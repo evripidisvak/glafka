@@ -34,6 +34,7 @@ from glafka.core.metadata.epub_writer import write_epub_metadata
 from glafka.core.metadata.pdf import parse_pdf
 from glafka.core.models import (
     Book,
+    BookFile,
     BookFilter,
     BookSort,
     Destination,
@@ -42,7 +43,8 @@ from glafka.core.models import (
     HistoryAction,
     HistoryEntry,
 )
-from glafka.core.send import SendResult, send_to_usb
+from glafka.core.optimize import needs_optimizing, optimize, oversized, split_verdict
+from glafka.core.send import SendResult, choose_format, device_path, send_to_usb
 
 log = logging.getLogger(__name__)
 
@@ -93,12 +95,15 @@ class LibraryManager:
         return import_files(paths, self.root_dir, self.db)
 
     def plan_import(self, paths: Iterable[Path]) -> ImportPlan:
-        return plan_import(paths, self.root_dir)
+        return plan_import(paths, self.root_dir, self.db)
 
     def run_import(
-        self, plan: ImportPlan, remove_original: RemoveOriginal | None = None
+        self,
+        plan: ImportPlan,
+        remove_original: RemoveOriginal | None = None,
+        optimize: bool = False,
     ) -> Iterator[ItemOutcome]:
-        return run_import(plan, self.root_dir, self.db, remove_original)
+        return run_import(plan, self.root_dir, self.db, remove_original, optimize)
 
     def import_calibre(self, calibre_root: Path, progress: ProgressCallback) -> ImportSummary:
         return import_calibre_library(calibre_root, self.root_dir, self.db, progress)
@@ -358,6 +363,95 @@ class LibraryManager:
 
     def emails_pending(self) -> set[tuple[str, str]]:
         return self.db.emails_pending()
+
+    def optimize_book(self, book_id: str, remove_current: RemoveOriginal) -> Book:
+        """Split the book's EPUB for e-readers; `remove_current` takes the file as it was
+        (the UI moves it to the Trash). Nothing changes unless all of it works."""
+        book = self.db.get_book_by_id(book_id)
+        if book is None:
+            raise NotFoundError(f"Book '{book_id}' not found")
+        file = next((f for f in book.files if f.format == "epub"), None)
+        if file is None or not self._inside_library(Path(file.file_path)):
+            raise GlafkaError(f"'{book.title}' has no EPUB in the library")
+        path = Path(file.file_path)
+        if not needs_optimizing(path) or self.db.is_unsplittable(file.sha256):
+            return book  # nothing to do, e.g. a second click queued behind the first
+        optimized = path.with_name(f".{path.name}.optimized")
+        trashed = False
+        try:
+            try:
+                added = optimize(path, out=optimized)
+            except MetadataError:
+                self.db.mark_unsplittable(file.sha256)  # fails the same way every time
+                raise
+            if not added:
+                self.db.mark_unsplittable(file.sha256)  # stop offering it
+                raise GlafkaError(f"'{book.title}' has no text file Glafka can split")
+            # recorded first: a busy database leaves file and record as they were
+            sha256 = compute_sha256(optimized)
+            self.db.update_file_content(file.id, sha256, optimized.stat().st_size)
+            try:
+                try:
+                    remove_current(path)
+                except Exception as e:  # remover comes from the UI (GIO)
+                    raise GlafkaError(f"Could not move {path.name} to the Trash: {e}") from e
+                trashed = True
+                try:
+                    os.replace(optimized, path)
+                except OSError as e:  # keep the optimized copy: it is all that is left here
+                    raise GlafkaError(
+                        f"Could not put the optimized {path.name} in place ({e}). "
+                        "The previous file is in the Trash: restore it from there."
+                    ) from e
+            except GlafkaError:
+                self._unrecord(file)  # matches the file again (or the one in the Trash)
+                raise
+        finally:
+            if not trashed:
+                optimized.unlink(missing_ok=True)
+        try:
+            if needs_optimizing(path) and split_verdict(path) is False:
+                self.db.mark_unsplittable(sha256)  # e.g. one table too big to cut
+        except RECOVERABLE_ERRORS as e:
+            log.warning("Could not check %s again: %s", path, e)
+        updated = self.db.get_book_by_id(book_id)
+        if updated is None:
+            raise NotFoundError(f"Book '{book_id}' vanished while optimizing")
+        return updated
+
+    def _unrecord(self, file: BookFile) -> None:
+        try:
+            self.db.update_file_content(file.id, file.sha256, file.file_size)
+        except RECOVERABLE_ERRORS as e:
+            log.warning("Could not restore the record of %s: %s", file.file_path, e)
+
+    def would_replace(self, book_id: str, destination: Destination) -> bool:
+        """Whether a USB send replaces a copy already on that reader: one at the very path
+        the send writes to (another format or an older name is left alone)."""
+        book = self.db.get_book_by_id(book_id)
+        file = choose_format(book, destination) if book else None
+        if book is None or file is None or destination.kind != "usb":
+            return False
+        target = str(device_path(book, file.format, destination.books_folder))
+        return any(
+            c.destination_id == destination.id and c.path == target
+            for c in self.db.device_copies(book_id)
+        )
+
+    def slow_size(self, file: BookFile) -> int:
+        """Size of the text file that makes this EPUB slow on readers, or 0; files known to be
+        unsplittable count as 0, so nothing keeps offering what can't be done."""
+        if file.format != "epub" or self.db.is_unsplittable(file.sha256):
+            return 0
+        if not self._inside_library(Path(file.file_path)):
+            return 0  # optimize_book won't touch it, so don't offer it
+        return oversized(Path(file.file_path))
+
+    def set_send_as_is(self, book_id: str) -> None:
+        self.db.set_send_as_is(book_id)
+
+    def sends_as_is(self, book_id: str) -> bool:
+        return self.db.sends_as_is(book_id)
 
     def forget_email(self, destination: Destination, book_id: str) -> None:
         """Mark as Removed for an emailed book that never showed up on the reader."""

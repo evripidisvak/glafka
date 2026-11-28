@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from gi.repository import Adw, Gio, Gtk
 
-from glafka.core.models import Book, Destination
+from glafka.core.models import Book, BookFile, Destination
 from glafka.core.text import html_to_text
 from glafka.ui.book_card import framed_picture, generated_cover, load_texture
 from glafka.ui.book_object import BookObject
@@ -38,8 +38,12 @@ class DetailsPane:
         on_set_cover: Callable[[str], None],
         on_remove_cover: Callable[[str], None],
         on_generated_cover: Callable[[str], None],
+        on_optimize: Callable[[str], None],
+        slow_size: Callable[[BookFile], int],  # > 0: e-readers open this file slowly
     ) -> None:
         self._on_save = on_save
+        self._on_optimize = on_optimize
+        self._slow_size = slow_size
         self._on_send = on_send
         self._on_reader_action = on_reader_action
         actions = Gio.SimpleActionGroup()
@@ -294,19 +298,34 @@ class DetailsPane:
         self._shown_description = html_to_text(book.description or "")
         self.description_view.get_buffer().set_text(self._shown_description)
 
+        self._show_files(book)
+
+    def _show_files(self, book: Book) -> None:
+        """One row per format; a slow EPUB says so and offers to optimize it."""
         self.formats_list.remove_all()
         for file in book.files:
+            slow = self._slow_size(file) > 0
+            size = f"{file.file_size / (1024 * 1024):.2f} MB"
             row = Adw.ActionRow(
                 title=file.format.upper(),
-                subtitle=f"{file.file_size / (1024 * 1024):.2f} MB",
+                subtitle=f"{size} · opens slowly on e-readers" if slow else size,
             )
             row.add_prefix(Gtk.Image(icon_name="document-open-symbolic"))
+            if slow:
+                button = Gtk.Button(
+                    label="Optimize",
+                    valign=Gtk.Align.CENTER,
+                    tooltip_text="Split its text into smaller files, so e-readers open it quickly",
+                )
+                button.connect("clicked", lambda _b, book_id=book.id: self._on_optimize(book_id))
+                row.add_suffix(button)
             self.formats_list.append(row)
 
     def _on_book_changed(self, book_obj: BookObject) -> None:
         """A save, reload or file sync updated the book. Fields are not refilled:
         they may hold edits not saved yet (a file sync can finish seconds later)."""
         self._show_cover(book_obj.book)
+        self._show_files(book_obj.book)  # sizes change with syncs and optimizing
         self._remove_cover_action.set_enabled(bool(book_obj.book.cover_path))
         self._shown_description = html_to_text(book_obj.book.description or "")
 

@@ -10,12 +10,14 @@ from enum import Enum, auto
 from pathlib import Path
 
 from glafka.core.db import Database, clean_series
-from glafka.core.errors import RECOVERABLE_ERRORS, GlafkaError, NotFoundError
+from glafka.core.errors import RECOVERABLE_ERRORS, GlafkaError, MetadataError, NotFoundError
 from glafka.core.metadata import ExtractedMetadata
 from glafka.core.metadata.calibre import parse_calibre_opf
 from glafka.core.metadata.epub import parse_epub
 from glafka.core.metadata.pdf import parse_pdf
 from glafka.core.models import Book, BookFile, utc_now
+from glafka.core.optimize import needs_optimizing, split_verdict
+from glafka.core.optimize import optimize as optimize_epub
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +52,9 @@ class ItemOutcome:
     error: str | None = None
     original_removed: bool = False
     removal_error: str | None = None  # the original was meant to be removed but stays
+    optimized: int = 0  # library copies split for e-readers
+    optimize_error: str | None = None  # imported, but left as it was
+    kept_as_bought: bool = False  # meant to be moved, kept: the library's copy is optimized
 
 
 @dataclass
@@ -58,6 +63,8 @@ class ImportPlan:
 
     calibre_books: list[Path] = field(default_factory=list)
     files: list[Path] = field(default_factory=list)
+    slow: list[Path] = field(default_factory=list)  # items whose EPUB would be optimized
+    oversized: set[Path] = field(default_factory=set)  # EPUBs too big (quick size check)
 
     @property
     def items(self) -> list[Path]:
@@ -128,7 +135,9 @@ def import_file(file_path: Path, library_dir: Path, db: Database) -> ImportResul
     return _place_new_file(file_path, ext, sha256, meta, library_dir, db)
 
 
-def plan_import(paths: Iterable[Path], library_root: Path) -> ImportPlan:
+def plan_import(
+    paths: Iterable[Path], library_root: Path, db: Database | None = None
+) -> ImportPlan:
     """Expand what the user picked or dropped into things to import.
 
     A folder holding a Calibre library (metadata.db) is imported book by book with Calibre's
@@ -145,6 +154,26 @@ def plan_import(paths: Iterable[Path], library_root: Path) -> ImportPlan:
             plan.files.append(path)
     # The same file dropped on its own and inside a dropped folder: import it once
     plan.files = list(dict.fromkeys(plan.files))
+
+    calibre_epubs = [e for d in plan.calibre_books if (e := _first_epub(d)) is not None]
+    for epub in calibre_epubs + [f for f in plan.files if _extension(f) == "epub"]:
+        if needs_optimizing(epub):  # quick: sizes only; the dry run waits for the import
+            plan.oversized.add(epub)
+
+    def slow(epub: Path | None) -> bool:  # too big, not in the library, not known uncuttable
+        if epub is None or epub not in plan.oversized:
+            return False
+        if db is None:
+            return True
+        try:
+            sha256 = compute_sha256(epub)
+            return db.find_by_sha256(sha256) is None and not db.is_unsplittable(sha256)
+        except RECOVERABLE_ERRORS as e:  # its own import will say what's wrong
+            log.warning("Could not check %s: %s", epub, e)
+            return False
+
+    plan.slow = [d for d in plan.calibre_books if slow(_first_epub(d))]
+    plan.slow += [f for f in plan.files if slow(f)]
     return plan
 
 
@@ -169,14 +198,15 @@ def run_import(
     library_dir: Path,
     db: Database,
     remove_original: RemoveOriginal | None = None,
+    optimize: bool = False,
 ) -> Iterator[ItemOutcome]:
     """Import everything in the plan, one outcome per item, in `plan.items` order.
 
     With `remove_original`, single files are moved rather than copied; Calibre libraries
     are never changed.
     """
-    yield from import_calibre_books(plan.calibre_books, library_dir, db)
-    yield from import_files(plan.files, library_dir, db, remove_original)
+    yield from import_calibre_books(plan.calibre_books, library_dir, db, optimize, plan.oversized)
+    yield from import_files(plan.files, library_dir, db, remove_original, optimize, plan.oversized)
 
 
 # Outcomes after which the library holds the file's content, so the original may go.
@@ -193,6 +223,8 @@ def import_files(
     library_dir: Path,
     db: Database,
     remove_original: RemoveOriginal | None = None,
+    optimize: bool = False,
+    oversized: set[Path] | None = None,  # the plan's size check; None: check each file
 ) -> Iterator[ItemOutcome]:
     """Import files one by one, yielding each outcome as soon as it is known.
 
@@ -207,9 +239,108 @@ def import_files(
             yield ItemOutcome(path, error=str(e))
             continue
         outcome = ItemOutcome(path, [result])
+        big = path in oversized if oversized is not None else None
+        keep = _handle_slow(outcome, db, optimize, path, big)
         if remove_original is not None and result.status in _ORIGINAL_SAFE_TO_REMOVE:
-            _remove_original(outcome, library_dir, remove_original)
+            if keep:
+                outcome.kept_as_bought = True  # said in the summary
+            else:
+                _remove_original(outcome, library_dir, remove_original)
         yield outcome
+
+
+def _first_epub(book_dir: Path) -> Path | None:
+    """The EPUB a Calibre folder's import takes (same order and test); later ones are skipped."""
+    try:
+        files = sorted(book_dir.iterdir())
+    except OSError:
+        return None  # unreadable folder: its import reports the error, for it alone
+    return next((f for f in files if f.is_file() and _extension(f) == "epub"), None)
+
+
+def _handle_slow(
+    outcome: ItemOutcome, db: Database, optimize: bool, source: Path | None, big: bool | None
+) -> bool:
+    """Optimize a slow EPUB just imported if asked. True: keep the source, the only copy as
+    bought once the library's copy is optimized; otherwise the move setting applies."""
+    try:
+        return _handle_slow_unsafe(outcome, db, optimize, source, big)
+    except RECOVERABLE_ERRORS as e:  # the book is in: trouble here is this book's alone
+        log.warning("Could not finish optimizing %s: %s", outcome.path, e)
+        if optimize:
+            outcome.optimize_error = str(e)
+        return False  # the library copy is unchanged: as bought
+
+
+def _handle_slow_unsafe(
+    outcome: ItemOutcome, db: Database, optimize: bool, source: Path | None, big: bool | None
+) -> bool:
+    if source is None or _extension(source) != "epub":
+        return False
+    if big is None:
+        big = needs_optimizing(source)
+    if not big:
+        return False
+    added = [
+        r
+        for r in outcome.results
+        if r.format == "epub" and r.status in (ImportStatus.IMPORTED, ImportStatus.FORMAT_ADDED)
+    ]
+    if not added:  # already in the library: keep this if the library holds it optimized
+        return any(_optimized_here(r) for r in outcome.results if r.format == "epub")
+    keep = False
+    for result in added:
+        file = next((f for f in result.book.files if f.format == "epub"), None)
+        if optimize and file is not None and not db.is_unsplittable(file.sha256):
+            keep |= _optimize_copy(outcome, file, db)
+    return keep  # Don't Optimize: no dry run; the details find out on the first try
+
+
+def _optimized_here(result: ImportResult) -> bool:
+    """The source is slow but the library's copy isn't: the copy was optimized."""
+    file = next((f for f in result.book.files if f.format == "epub"), None)
+    return file is not None and not needs_optimizing(Path(file.file_path))
+
+
+def _optimize_copy(outcome: ItemOutcome, file: BookFile, db: Database) -> bool:
+    """True if the library copy is now optimized (its source is then the only one as bought)."""
+    path = Path(file.file_path)
+    optimized = path.with_name(f".{path.name}.optimized")
+    try:
+        try:
+            added = optimize_epub(path, out=optimized)
+        except MetadataError as e:  # will fail the same way next time: stop offering it
+            log.warning("Could not optimize %s: %s", path, e)
+            db.mark_unsplittable(file.sha256)
+            outcome.optimize_error = str(e)
+            return False
+        if not added:
+            db.mark_unsplittable(file.sha256)
+            outcome.optimize_error = f"{path.name} has no text file Glafka can split"
+            return False
+        # recorded before the swap: a busy database leaves file and record as they were
+        sha256 = compute_sha256(optimized)
+        db.update_file_content(file.id, sha256, optimized.stat().st_size)
+        try:
+            os.replace(optimized, path)
+        except OSError:
+            db.update_file_content(file.id, file.sha256, file.file_size)  # back as it was
+            raise
+    finally:
+        optimized.unlink(missing_ok=True)
+    outcome.optimized += 1
+    try:  # done: these only tidy up, so trouble here is logged, not reported
+        if needs_optimizing(path) and split_verdict(path) is False:
+            db.mark_unsplittable(sha256)  # e.g. one table too big to cut: as good as it gets
+        fresh = db.get_book_by_id(file.book_id)
+    except RECOVERABLE_ERRORS as e:
+        log.warning("Optimized %s; could not check it again: %s", path, e)
+        return True
+    if fresh is not None:  # every result of this book: a Calibre PDF result came later
+        for result in outcome.results:
+            if result.book.id == fresh.id:
+                result.book = fresh
+    return True
 
 
 def _remove_original(outcome: ItemOutcome, library_dir: Path, remove: RemoveOriginal) -> None:
@@ -388,7 +519,11 @@ def find_calibre_books(calibre_root: Path) -> list[Path]:
 
 
 def import_calibre_books(
-    book_dirs: Iterable[Path], library_dir: Path, db: Database
+    book_dirs: Iterable[Path],
+    library_dir: Path,
+    db: Database,
+    optimize: bool = False,
+    oversized: set[Path] | None = None,
 ) -> Iterator[ItemOutcome]:
     """Like import_files, one outcome per Calibre book folder."""
     for book_dir in book_dirs:
@@ -398,7 +533,11 @@ def import_calibre_books(
             log.warning("Import of %s failed: %s", book_dir, e)
             yield ItemOutcome(book_dir, error=str(e))
         else:
-            yield ItemOutcome(book_dir, results)
+            outcome = ItemOutcome(book_dir, results)
+            epub = _first_epub(book_dir)
+            big = (epub in oversized) if oversized is not None and epub else None
+            _handle_slow(outcome, db, optimize, epub, big)  # Calibre files are never removed
+            yield outcome
 
 
 def import_calibre_library(
