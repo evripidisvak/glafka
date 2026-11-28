@@ -522,7 +522,10 @@ def test_the_dry_run_covers_relinking_too(tmp_path):
     book = make_book(tmp_path / "b.epub")
     with zipfile.ZipFile(book) as zf:
         files = {n: zf.read(n) for n in zf.namelist()}
-    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].decode().encode("utf-16")
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].replace(
+        b"to the end",
+        b"to the \xe9nd",  # says UTF-8, isn't
+    )
     rebuild(book, files)
 
     assert needs_optimizing(book) and not cuttable(book)
@@ -533,9 +536,13 @@ def test_the_dry_run_covers_relinking_too(tmp_path):
 def test_uncuttable_books_are_known_from_the_import_on(tmp_path, library):
     whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>")
 
-    [outcome] = list(library.run_import(library.plan_import([whole])))  # not optimizing
+    [outcome] = list(library.run_import(library.plan_import([whole])))  # Don't Optimize
+    book = outcome.results[0].book
+    assert library.slow_size(book.files[0]) > 0  # offered once, like a book from before 0.4.0
 
-    assert library.slow_size(outcome.results[0].book.files[0]) == 0
+    with pytest.raises(GlafkaError, match="split"):
+        library.optimize_book(book.id, lambda p: p.unlink())
+    assert library.slow_size(library.get_book_by_id(book.id).files[0]) == 0
 
 
 def test_a_book_still_slow_after_optimizing_is_not_offered_again(tmp_path, library):
@@ -553,7 +560,10 @@ def test_a_failing_optimize_is_remembered(tmp_path, library):
     book_path = make_book(tmp_path / "b.epub")
     with zipfile.ZipFile(book_path) as zf:
         files = {n: zf.read(n) for n in zf.namelist()}
-    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].decode().encode("utf-16")
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].replace(
+        b"to the end",
+        b"to the \xe9nd",  # says UTF-8, isn't
+    )
     rebuild(book_path, files)
     book = library.import_file(book_path).book  # no plan: nothing checked yet
 
@@ -593,10 +603,9 @@ def test_each_slow_file_gets_one_dry_run(tmp_path, library, monkeypatch):
     slow = make_book(tmp_path / "slow.epub")
 
     plan = library.plan_import([slow])
-    assert calls == []  # the search stays quick: no dry runs there
-    [outcome] = list(library.run_import(plan, lambda p: None))  # move on, no optimize
+    list(library.run_import(plan, lambda p: None))  # move on, Don't Optimize
 
-    assert calls == [Path(outcome.results[0].book.files[0].file_path)]  # once, on the copy
+    assert calls == []  # neither the search nor Don't Optimize runs a dry run
 
 
 def rebuild(book, files):
@@ -1063,3 +1072,98 @@ def test_optimize_skips_files_known_to_be_uncuttable(tmp_path, library):
 
     assert next(o for o in outcomes if o.path == whole).optimize_error is None  # not tried
     assert next(o for o in outcomes if o.path == slow).optimized == 1
+
+
+# Medium round (PR #6)
+
+
+def test_dont_optimize_lets_move_to_trash_work_as_usual(tmp_path, library):
+    slow = make_book(tmp_path / "slow.epub")
+    removed = []
+
+    [outcome] = list(library.run_import(library.plan_import([slow]), removed.append))
+
+    assert removed == [slow] and not outcome.kept_as_bought  # the library copy is as bought
+
+
+def test_a_failed_optimize_lets_move_to_trash_work_as_usual(tmp_path, library, monkeypatch):
+    import sqlite3
+
+    slow = make_book(tmp_path / "slow.epub")
+
+    def locked(*_a):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(library.db, "update_file_content", locked)
+    removed = []
+
+    [outcome] = list(library.run_import(library.plan_import([slow]), removed.append, True))
+
+    assert removed == [slow] and outcome.optimize_error and not outcome.kept_as_bought
+
+
+def test_utf16_and_declared_encodings_are_read_and_written_back(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].decode().encode("utf-16")
+    files["OEBPS/toc.ncx"] = (
+        files["OEBPS/toc.ncx"]
+        .replace(b'<?xml version="1.0"?>', b'<?xml version="1.0" encoding="windows-1252"?>')
+        .replace(b"<text>Late</text>", "<text>Café</text>".encode("cp1252"))
+    )
+    rebuild(book, files)
+
+    assert optimize(book) >= 2
+
+    with zipfile.ZipFile(book) as zf:
+        small = zf.read("OEBPS/Text/small.xhtml")
+        ncx = zf.read("OEBPS/toc.ncx")
+    assert small.startswith((b"\xff\xfe", b"\xfe\xff"))  # still UTF-16
+    assert re.search(r'href="the%20book_split\d+\.xhtml#p399"', small.decode("utf-16"))
+    assert "Café".encode("cp1252") in ncx and re.search(rb"the%20book_split\d+\.xhtml#h300", ncx)
+
+
+def test_parts_declare_the_utf8_they_are_written_in(tmp_path):
+    words = "café " * 160
+    body = "<section>" + "".join(f'<p id="p{n}">{n} {words}</p>' for n in range(400)) + "</section>"
+    book = make_book(tmp_path / "b.epub", big_body=body)
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    chapter = (
+        files[f"OEBPS/{BIG}"]
+        .decode()
+        .replace('encoding="UTF-8"', 'encoding="iso-8859-1"')
+        .replace(
+            "<head>",
+            '<head><meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1"/>',
+        )
+    )
+    files[f"OEBPS/{BIG}"] = chapter.encode("latin-1")
+    rebuild(book, files)
+
+    optimize(book)
+
+    with zipfile.ZipFile(book) as zf:
+        for name in parts_of(zf):
+            data = zf.read(name)
+            assert b"charset=UTF-8" in data and b"iso-8859-1" not in data
+            assert "café".encode() in data  # really UTF-8
+
+
+def test_code_samples_that_look_like_links_are_left_alone(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    sample = b'<pre>&lt;a href="the%20book.xhtml#p399"&gt;</pre>'
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].replace(
+        b"</body>", sample + b"</body>"
+    )
+    rebuild(book, files)
+
+    optimize(book)
+
+    with zipfile.ZipFile(book) as zf:
+        small = zf.read("OEBPS/Text/small.xhtml")
+    assert sample in small  # text, not a link
+    assert re.search(rb'<a href="the%20book_split\d+\.xhtml#p399"', small)  # the real link moved

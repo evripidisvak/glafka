@@ -1,6 +1,7 @@
 """Split an EPUB's oversized text files: readers parse a whole file on each open.
 Only the split files, the links into them, the manifest and the spine change."""
 
+import codecs
 import copy
 import logging
 import posixpath
@@ -37,6 +38,8 @@ _BLOCKS = _WRAPPERS | {
 }  # fmt: skip
 _STARTS = {"h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_TAG = re.compile(r"<!--.*?-->|<!\[CDATA\[.*?\]\]>|<[^<>]+>", re.S)  # links live in tags only
+_XML_ENCODING = re.compile(rb"""^\s*<\?xml[^>]*?\bencoding\s*=\s*["']([A-Za-z0-9._-]+)["']""")
 _LINK_ATTR = re.compile(r"""(\s(?:[\w.-]+:)?(?:href|src)\s*=\s*)(["'])(.*?)\2""", re.S)
 # Recomputed per file; other manifest properties are copied as they are
 _CONTENT_PROPERTIES = {"svg", "mathml", "scripted"}
@@ -228,18 +231,19 @@ class _Plan:
             name = resolve_href(opf_dir, item.get("href") or "")
             if item.get("media-type") in _LINKING_TYPES and name not in self.parts:
                 if name in existing:
-                    text = self.zin.read(name).decode("utf-8")
+                    text, encoding = _decode(self.zin.read(name))
                     relinked = self._relink_text(text, name)
                     if relinked != text:
-                        replace[name] = relinked.encode("utf-8")
-        opf = self._grow_package(self.zin.read(self.opf_name).decode("utf-8"))
+                        replace[name] = relinked.encode(encoding)
+        opf, encoding = _decode(self.zin.read(self.opf_name))
+        opf = self._grow_package(opf)
         self._check_listed(opf)
-        replace[self.opf_name] = self._relink_text(opf, self.opf_name).encode("utf-8")
+        replace[self.opf_name] = self._relink_text(opf, self.opf_name).encode(encoding)
         return replace, add
 
     def _check_listed(self, opf: str) -> None:
         """Every new file in the manifest and the spine, or nothing is written."""
-        package = etree.fromstring(opf.encode("utf-8"), _PARSER)
+        package = etree.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", opf).encode(), _PARSER)
         manifest = {i.get("id") for i in package.iter(f"{{{OPF}}}item")}
         spine = {r.get("idref") for r in package.iter(f"{{{OPF}}}itemref")}
         if any(i not in manifest or i not in spine for i in self.new_ids):
@@ -297,7 +301,11 @@ class _Plan:
             new = self._target(value, here, None)
             return m.group(0) if new is None else f"{m.group(1)}{m.group(2)}{new}{m.group(2)}"
 
-        return _LINK_ATTR.sub(sub, text)
+        def in_tag(m: re.Match[str]) -> str:  # text like a code sample is never a link
+            tag = m.group(0)
+            return tag if tag.startswith(("<!--", "<![CDATA[")) else _LINK_ATTR.sub(sub, tag)
+
+        return _TAG.sub(in_tag, text)
 
     def _grow_package(self, opf: str) -> str:
         """Manifest items and spine entries for the new files, right after their original."""
@@ -474,7 +482,26 @@ def _check_same_text(root: etree._Element, htmls: list[etree._Element], name: st
         raise MetadataError(f"Splitting {name} would change its text; left unchanged")
 
 
+def _decode(data: bytes) -> tuple[str, str]:
+    """Text and the encoding to write it back in: byte-order mark, XML declaration, else UTF-8."""
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig"), "utf-8-sig"
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16"), "utf-16"
+    declared = _XML_ENCODING.match(data)
+    encoding = declared.group(1).decode("ascii") if declared else "utf-8"
+    try:
+        return data.decode(encoding), encoding
+    except LookupError as e:
+        raise MetadataError(f"Unknown encoding {encoding}") from e
+
+
 def _serialize(html: etree._Element, doctype: str | None) -> bytes:
+    for meta in html.iter(f"{{{XHTML}}}meta"):  # parts are written as UTF-8: say so
+        if meta.get("charset") is not None:
+            meta.set("charset", "UTF-8")
+        if "charset=" in (meta.get("content") or "").lower():
+            meta.set("content", re.sub(r"(?i)charset=[^;]*", "charset=UTF-8", meta.get("content")))
     for el in html.iter():
         if isinstance(el.tag, str) and el.text is None and len(el) == 0 and _local(el) not in VOID:
             el.text = ""  # <span></span>, never <span/>: HTML parsers misread the short form

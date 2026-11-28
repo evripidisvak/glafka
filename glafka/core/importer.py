@@ -261,15 +261,15 @@ def _first_epub(book_dir: Path) -> Path | None:
 def _handle_slow(
     outcome: ItemOutcome, db: Database, optimize: bool, source: Path | None, big: bool | None
 ) -> bool:
-    """Optimize a slow EPUB just imported if asked; remember one that can't be cut.
-    True: keep the source, the as-bought copy of a book optimized (or optimizable) here."""
+    """Optimize a slow EPUB just imported if asked. True: keep the source, the only copy as
+    bought once the library's copy is optimized; otherwise the move setting applies."""
     try:
         return _handle_slow_unsafe(outcome, db, optimize, source, big)
     except RECOVERABLE_ERRORS as e:  # the book is in: trouble here is this book's alone
         log.warning("Could not finish optimizing %s: %s", outcome.path, e)
         if optimize:
             outcome.optimize_error = str(e)
-        return True  # unsure: keep the original
+        return False  # the library copy is unchanged: as bought
 
 
 def _handle_slow_unsafe(
@@ -286,33 +286,24 @@ def _handle_slow_unsafe(
         for r in outcome.results
         if r.format == "epub" and r.status in (ImportStatus.IMPORTED, ImportStatus.FORMAT_ADDED)
     ]
-    if not added:  # already in the library: keep this if the library can still use it
-        return any(_still_useful(r, db) for r in outcome.results if r.format == "epub")
+    if not added:  # already in the library: keep this if the library holds it optimized
+        return any(_optimized_here(r) for r in outcome.results if r.format == "epub")
     keep = False
     for result in added:
         file = next((f for f in result.book.files if f.format == "epub"), None)
-        if file is None or db.is_unsplittable(file.sha256):
-            continue  # known: nothing to cut, nothing to keep the original for
-        if optimize:
+        if optimize and file is not None and not db.is_unsplittable(file.sha256):
             keep |= _optimize_copy(outcome, file, db)
-            continue
-        verdict = split_verdict(Path(file.file_path))  # the copy: local, unlike a USB stick
-        if verdict is False:
-            db.mark_unsplittable(file.sha256)  # never offered
-        keep |= verdict is not False  # None: unknown, so keep it
-    return keep
+    return keep  # Don't Optimize: no dry run; the details find out on the first try
 
 
-def _still_useful(result: ImportResult, db: Database) -> bool:
-    """The library's copy is optimized, or may still be: its as-bought original stays."""
+def _optimized_here(result: ImportResult) -> bool:
+    """The source is slow but the library's copy isn't: the copy was optimized."""
     file = next((f for f in result.book.files if f.format == "epub"), None)
-    if file is None:
-        return False
-    return not needs_optimizing(Path(file.file_path)) or not db.is_unsplittable(file.sha256)
+    return file is not None and not needs_optimizing(Path(file.file_path))
 
 
 def _optimize_copy(outcome: ItemOutcome, file: BookFile, db: Database) -> bool:
-    """True if the library copy is now optimized, or might still be (keep the original)."""
+    """True if the library copy is now optimized (its source is then the only one as bought)."""
     path = Path(file.file_path)
     optimized = path.with_name(f".{path.name}.optimized")
     try:
