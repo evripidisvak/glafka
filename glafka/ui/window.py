@@ -22,6 +22,7 @@ from glafka.core.models import (
     DeviceCopy,
     HistoryAction,
 )
+from glafka.core.optimize import oversized
 from glafka.core.send import SendResult, SendStatus, choose_format
 from glafka.ui import cover_image
 from glafka.ui.book_card import create_book_card, create_book_row
@@ -100,6 +101,7 @@ class _ImportTally:
     originals_kept: int = 0  # meant to be moved, but the Trash refused
     optimized: int = 0
     not_optimized: int = 0  # imported as they were
+    kept_as_bought: int = 0  # meant to be moved; their library copy is optimized
 
     def summary(self, cancelled: bool, error: Exception | None) -> str:
         """One toast line, e.g. "Imported 2 book(s), skipped 'X' (already in library)"."""
@@ -128,6 +130,8 @@ class _ImportTally:
             parts.append(f"optimized {self.optimized} for e-readers")
         if self.not_optimized:
             parts.append(f"{self.not_optimized} could not be optimized")
+        if self.kept_as_bought:
+            parts.append(f"kept {self.kept_as_bought} original(s) as bought")
         text = ", ".join(parts)
 
         if error is not None:
@@ -164,6 +168,8 @@ class Window(Adw.ApplicationWindow):
         self._emails_in_flight: set[tuple[str, str]] = set()  # (book id, destination id)
         self.worker = LibraryWorker()
         self._import_job: Job | None = None
+        self._import_asking = False  # the optimize dialog is open: an import is on its way
+        self._slow_sizes: dict[tuple[str, str], int] = {}  # (file id, sha256): no zip per redraw
         self._closing = False
         self.connect("close-request", self._on_close_request)
         self._setup_ui()
@@ -961,7 +967,7 @@ class Window(Adw.ApplicationWindow):
         """Import files and folders on the worker: first find the ebooks, then import them."""
         if self.library is None or not paths:
             return
-        if self._import_job is not None:
+        if self._import_job is not None or self._import_asking:
             self.toast("Wait for the current import to finish")
             return
         plans: list[ImportPlan] = []
@@ -991,6 +997,7 @@ class Window(Adw.ApplicationWindow):
             return
         if plan.slow:
             self._progress.hide()
+            self._import_asking = True
             self._ask_optimize(plan)
             return
         self._start_import(plan)
@@ -1027,8 +1034,12 @@ class Window(Adw.ApplicationWindow):
         dialog.add_response("optimize", "Optimize")
         dialog.set_response_appearance("optimize", Adw.ResponseAppearance.SUGGESTED)
 
+        root = self.library.root_dir if self.library is not None else None
+
         def on_response(_dialog: Adw.AlertDialog, response: str) -> None:
-            if response != "cancel" and self.library is not None:
+            self._import_asking = False
+            # into the library it was planned for, not one opened meanwhile
+            if response != "cancel" and self.library is not None and self.library.root_dir == root:
                 self._start_import(plan, optimize=response == "optimize")
 
         dialog.connect("response", on_response)
@@ -1064,6 +1075,8 @@ class Window(Adw.ApplicationWindow):
         tally.optimized += outcome.optimized
         if outcome.optimize_error is not None:
             tally.not_optimized += 1
+        if outcome.kept_as_bought:
+            tally.kept_as_bought += 1
         for result in outcome.results:
             match result.status:
                 case ImportStatus.IMPORTED:
@@ -1085,6 +1098,7 @@ class Window(Adw.ApplicationWindow):
         if self._closing:
             return
         self._progress.hide()
+        self._slow_sizes.clear()  # files found uncuttable while importing
         if self._is_current(job) and (summary := tally.summary(job.cancelled, error)):
             self.toast(summary)
 
@@ -1369,27 +1383,25 @@ class Window(Adw.ApplicationWindow):
             if book is None or self.library.sends_as_is(book_id):
                 return False
             file = choose_format(book, destination)
-            size = self.library.slow_size(file) if file else 0
+            size = self._slow_size(file) if file else 0
             if not size:
                 return False
-            folder = destination.books_folder.strip("/") + "/"
-            replaced = destination.kind == "usb" and any(
-                c.destination_id == destination_id and c.path.startswith(folder)
-                for c in self.library.device_copies(book_id)
-            )
+            replaced = self.library.would_replace(book_id, destination)
         except RECOVERABLE_ERRORS as e:
             log.warning("Could not check whether '%s' opens slowly: %s", book_id, e)
             return False
         dialog = Adw.AlertDialog(
             heading="Optimize Before Sending?",
             body=(
-                f"“{book.title}” opens slowly on e-readers. The current file goes to the Trash."
+                f"“{book.title}” opens slowly on e-readers. If you optimize it, the current file "
+                "goes to the Trash"
                 + (
-                    f" The copy on {destination.name} will be replaced, which resets your "
-                    "reading position."
+                    f" and the copy on {destination.name} is replaced, which resets your "
+                    "reading position"
                     if replaced
                     else ""
                 )
+                + "."
             ),
             default_response="optimize",
             close_response="cancel",
@@ -1403,7 +1415,10 @@ class Window(Adw.ApplicationWindow):
             if self.library is None or response == "cancel":
                 return
             if response == "optimize":
-                self._optimize(book_id, then=lambda: self._send_now(book_id, destination_id))
+                self._optimize(
+                    book_id,  # the dialog said the copy there is replaced: no second prompt
+                    then=lambda: self._send_now(book_id, destination_id, replace=replaced),
+                )
                 return
             try:
                 self.library.set_send_as_is(book_id)  # don't ask again for this book
@@ -1418,11 +1433,14 @@ class Window(Adw.ApplicationWindow):
     def _slow_size(self, file: BookFile) -> int:
         if self.library is None:
             return 0
-        try:
-            return self.library.slow_size(file)
-        except RECOVERABLE_ERRORS as e:
-            log.warning("Could not check %s: %s", file.file_path, e)
-            return 0
+        key = (file.id, file.sha256)  # a new hash (sync, optimize) asks again
+        if key not in self._slow_sizes:
+            try:
+                self._slow_sizes[key] = self.library.slow_size(file)
+            except RECOVERABLE_ERRORS as e:
+                log.warning("Could not check %s: %s", file.file_path, e)
+                return 0
+        return self._slow_sizes[key]
 
     def _confirm_optimize(self, book_id: str) -> None:
         position = self._store_position(book_id)
@@ -1459,10 +1477,18 @@ class Window(Adw.ApplicationWindow):
     def _on_optimized(self, job: Job, book: Book, then: Callable[[], None] | None) -> None:
         if not self._is_current(job):
             return
+        position = self._store_position(book.id)
+        before = self.store.get_item(position).book.files if position is not None else []
+        changed = [f.sha256 for f in before] != [f.sha256 for f in book.files]
         self._refresh_book(book)  # tile and details pane follow "changed"
         if then is not None:
-            then()
-        else:
+            epub = next((f for f in book.files if f.format == "epub"), None)
+            # nothing done and still slow: e.g. a click queued behind a failed one
+            if not changed and epub is not None and oversized(Path(epub.file_path)):
+                self.toast(f"Could not optimize '{book.title}'. Nothing was sent")
+            else:
+                then()
+        elif changed:  # a second click queued behind the first finds nothing to do
             self.toast(f"Optimized '{book.title}' for e-readers; the previous file is in the Trash")
 
     def _on_optimize_failed(
@@ -1470,7 +1496,9 @@ class Window(Adw.ApplicationWindow):
     ) -> None:
         if not self._is_current(job):
             return
-        self.toast(f"Could not optimize: {error}" + (". Nothing was sent" if then else ""))
+        self._slow_sizes.clear()  # the file may now be known as uncuttable
+        reason = str(error).rstrip(".")
+        self.toast(f"Could not optimize: {reason}" + (". Nothing was sent" if then else ""))
         try:
             book = self.library.get_book_by_id(book_id)
         except RECOVERABLE_ERRORS:

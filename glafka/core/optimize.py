@@ -1,13 +1,12 @@
-"""Split an EPUB's oversized text files so e-readers open it quickly.
-
-Readers parse a whole text file at a time; a book in one huge file is slow on every open.
-Only the split files, the links into them, the manifest and the spine change.
-"""
+"""Split an EPUB's oversized text files: readers parse a whole file on each open.
+Only the split files, the links into them, the manifest and the spine change."""
 
 import copy
+import logging
 import posixpath
 import re
 import zipfile
+import zlib
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -17,8 +16,11 @@ from glafka.core.errors import MetadataError
 from glafka.core.metadata.epub import find_opf_path, resolve_href
 from glafka.core.metadata.epub_writer import VOID, refuse_drm, rewrite_zip
 
+log = logging.getLogger(__name__)
+
 LIMIT = 260 * 1024  # Calibre's split size: "most EPUB readers cannot handle large file sizes"
 _SOFT, _HARD = 180 * 1024, 230 * 1024  # cut at a section or page start after _SOFT, by _HARD
+_MARGIN = 8 * 1024  # every part repeats <head>, the wrappers and the XML declaration
 
 XHTML = "http://www.w3.org/1999/xhtml"
 OPF = "http://www.idpf.org/2007/opf"
@@ -35,9 +37,22 @@ _BLOCKS = _WRAPPERS | {
 }  # fmt: skip
 _STARTS = {"h1", "h2", "h3", "h4", "h5", "h6", "section", "article"}
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-_LINK_ATTR = re.compile(r"""(\s(?:href|src)\s*=\s*)(["'])(.*?)\2""", re.S)
+_LINK_ATTR = re.compile(r"""(\s(?:[\w.-]+:)?(?:href|src)\s*=\s*)(["'])(.*?)\2""", re.S)
 # Recomputed per file; other manifest properties are copied as they are
 _CONTENT_PROPERTIES = {"svg", "mathml", "scripted"}
+# How damaged EPUBs fail while being read: none of them may stop an import
+_UNREADABLE = (
+    MetadataError,
+    OSError,
+    KeyError,
+    EOFError,
+    RuntimeError,  # e.g. a password-protected entry
+    NotImplementedError,  # e.g. an unknown compression
+    zipfile.BadZipFile,
+    zlib.error,
+    etree.XMLSyntaxError,
+    UnicodeDecodeError,
+)
 # Text files come from anywhere: no entities, no DTDs, no network; books can be huge
 _PARSER = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True, huge_tree=True)
 
@@ -52,7 +67,7 @@ def oversized(epub: Path) -> int:
                 return 0
             sizes = {info.filename: info.file_size for info in zf.infolist()}
             docs = [name for name, _item in _spine_documents(zf, find_opf_path(zf))]
-    except (OSError, zipfile.BadZipFile, KeyError, etree.XMLSyntaxError):
+    except _UNREADABLE:
         return 0
     largest = max((sizes.get(name, 0) for name in docs), default=0)
     return largest if largest > LIMIT else 0
@@ -62,20 +77,19 @@ def needs_optimizing(epub: Path) -> bool:
     return oversized(epub) > 0
 
 
-def splittable(epub: Path) -> bool:
-    """Whether optimize() would split anything: a dry run, so it reads the big files."""
+def split_verdict(epub: Path) -> bool | None:
+    """Dry run of optimize(): True splits, False never will, None unknown (could not read)."""
     try:
         with zipfile.ZipFile(epub) as zin:
             refuse_drm(zin)
-            return bool(_planned(zin).parts)
-    except (
-        MetadataError,
-        OSError,
-        KeyError,
-        zipfile.BadZipFile,
-        etree.XMLSyntaxError,
-        UnicodeDecodeError,
-    ):
+            plan = _planned(zin)
+            if not plan.parts:
+                return False
+            plan.files()  # relinking can fail too (e.g. a chapter not in UTF-8)
+            return True
+    except OSError:
+        return None  # e.g. a flaky USB stick: says nothing about the book
+    except _UNREADABLE:
         return False
 
 
@@ -91,7 +105,16 @@ def optimize(epub: Path, out: Path | None = None) -> int:
             replace, add = plan.files()
             rewrite_zip(zin, epub, replace, add, out=out, compress_added=True)
             return len(add)
-    except (KeyError, zipfile.BadZipFile, etree.XMLSyntaxError, UnicodeDecodeError) as e:
+    except (
+        KeyError,
+        EOFError,
+        RuntimeError,
+        NotImplementedError,
+        zipfile.BadZipFile,
+        zlib.error,
+        etree.XMLSyntaxError,
+        UnicodeDecodeError,
+    ) as e:
         raise MetadataError(f"Could not optimize {epub.name}: {e}") from e
 
 
@@ -99,7 +122,12 @@ def _planned(zin: zipfile.ZipFile) -> "_Plan":
     opf_name = find_opf_path(zin)
     plan = _Plan(zin, opf_name)
     for name, item in _spine_documents(zin, opf_name):
-        if zin.getinfo(name).file_size > LIMIT:
+        try:
+            size = zin.getinfo(name).file_size
+        except KeyError:
+            log.warning("%s is listed but not in the EPUB; skipped", name)
+            continue
+        if size > LIMIT:
             plan.split(name, item)
     return plan
 
@@ -132,32 +160,52 @@ class _Plan:
         self.moves: dict[str, dict[str, str]] = {}  # doc -> {id: file it is in now}
         self.items: dict[str, etree._Element] = {}  # doc -> its manifest item
         self.doctypes: dict[str, str | None] = {}
+        self.new_ids: list[str] = []  # manifest ids given to the new files
 
     def split(self, name: str, item: etree._Element) -> None:
-        raw = self.zin.read(name)
-        tree = etree.fromstring(raw, _PARSER).getroottree()
+        """Plans one chapter; one that can't be read or cut safely stays whole."""
+        try:
+            tree = etree.fromstring(self.zin.read(name), _PARSER).getroottree()
+        except etree.XMLSyntaxError as e:
+            log.warning("Leaving %s whole: %s", name, e)
+            return
+        # declared in the file's own header, which the parts can't keep; &nbsp; from a
+        # public header like XHTML 1.1's is fine: every part repeats that header
+        dtd = tree.docinfo.internalDTD
+        if dtd is not None and next(dtd.iterentities(), None) is not None:
+            log.warning("Leaving %s whole: it defines its own entities", name)
+            return
         htmls = _split_document(tree.getroot())
         if len(htmls) < 2:
             return  # nothing to cut between (one huge paragraph, or text right in <body>)
         names = [name] + [self._new_name(name, n) for n in range(2, len(htmls) + 1)]
-        _check_same_text(tree.getroot(), htmls, name)
+        try:
+            _check_same_text(tree.getroot(), htmls, name)
+        except MetadataError as e:
+            log.warning("%s", e)
+            return  # this chapter stays whole; the others may still be split
         moves: dict[str, str] = {}
         for part_name, html in zip(names, htmls, strict=True):
             for el in html.iter():
-                if isinstance(el.tag, str) and el.get("id") is not None:
-                    moves.setdefault(el.get("id"), part_name)
+                if not isinstance(el.tag, str):
+                    continue
+                # <a name> anchors: link targets in older EPUBs, like ids
+                for anchor in (el.get("id"), el.get("name") if _local(el) == "a" else None):
+                    if anchor is not None:
+                        moves.setdefault(anchor, part_name)
         self.parts[name] = list(zip(names, htmls, strict=True))
         self.moves[name] = moves
         self.items[name] = item
         self.doctypes[name] = tree.docinfo.doctype or None
 
     def _new_name(self, name: str, n: int) -> str:
-        stem, dot, ext = name.rpartition(".")
-        stem, ext = (stem, dot + ext) if dot else (name, "")
-        candidate, k = f"{stem}_split{n:03d}{ext}", 1
+        folder, slash, base = name.rpartition("/")  # a dot in a folder name is no extension
+        stem, dot, ext = base.rpartition(".")
+        stem, ext = (stem, dot + ext) if dot and stem else (base, "")
+        candidate, k = f"{folder}{slash}{stem}_split{n:03d}{ext}", 1
         while candidate in self.names:
             k += 1
-            candidate = f"{stem}_split{n:03d}_{k}{ext}"
+            candidate = f"{folder}{slash}{stem}_split{n:03d}_{k}{ext}"
         self.names.add(candidate)
         return candidate
 
@@ -185,8 +233,17 @@ class _Plan:
                     if relinked != text:
                         replace[name] = relinked.encode("utf-8")
         opf = self._grow_package(self.zin.read(self.opf_name).decode("utf-8"))
+        self._check_listed(opf)
         replace[self.opf_name] = self._relink_text(opf, self.opf_name).encode("utf-8")
         return replace, add
+
+    def _check_listed(self, opf: str) -> None:
+        """Every new file in the manifest and the spine, or nothing is written."""
+        package = etree.fromstring(opf.encode("utf-8"), _PARSER)
+        manifest = {i.get("id") for i in package.iter(f"{{{OPF}}}item")}
+        spine = {r.get("idref") for r in package.iter(f"{{{OPF}}}itemref")}
+        if any(i not in manifest or i not in spine for i in self.new_ids):
+            raise MetadataError("The package document did not take the new files")
 
     def _target(self, value: str, here: str, doc: str | None) -> str | None:
         """New link text for `value` written in file `here`, or None to keep it.
@@ -197,7 +254,8 @@ class _Plan:
         if not sep or not frag:
             return None  # whole file: the first part keeps the name
         if path:
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(here), unquote(path)))
+            joined = posixpath.join(posixpath.dirname(here), unquote(path))
+            target = posixpath.normpath(joined).lstrip("/")  # "/OEBPS/x": from the zip's root
         elif doc is not None:
             target = doc
         else:
@@ -263,6 +321,7 @@ class _Plan:
                     k += 1
                     new_id = f"{item_id}_split{n:03d}_{k}"
                 taken.add(new_id)
+                self.new_ids.append(new_id)
                 href = quote(posixpath.relpath(part_name, opf_dir or "."))
                 props = " ".join(_properties(original, html))
                 new_items.append(
@@ -289,9 +348,13 @@ def _split_document(root: etree._Element) -> list[etree._Element]:
     body = root.find(f"{{{XHTML}}}body")
     if body is None or not _splittable(body, is_body=True):
         return []
+    hard = min(_HARD, LIMIT - (_size(head) if head is not None else 0) - _MARGIN)
+    if hard < 32 * 1024:
+        return []  # the head alone fills a part: splitting can't help
+    soft = min(_SOFT, hard - 50 * 1024) if hard > 100 * 1024 else hard // 2
     leaves: list[tuple[tuple[etree._Element, ...], etree._Element]] = []
-    _collect(body, (), leaves)
-    groups = _group(leaves)
+    _collect(body, (), leaves, hard)
+    groups = _group(leaves, soft, hard)
     if len(groups) < 2:
         return []
     last_leaf: dict[etree._Element, int] = {}
@@ -358,11 +421,12 @@ def _collect(
     node: etree._Element,
     chain: tuple[etree._Element, ...],
     out: list[tuple[tuple[etree._Element, ...], etree._Element]],
+    hard: int,
 ) -> None:
     """The pieces to group: children, or the children of a child too big to keep whole."""
     for child in node:
-        if isinstance(child.tag, str) and _size(child) > _HARD and _splittable(child):
-            _collect(child, (*chain, child), out)
+        if isinstance(child.tag, str) and _size(child) > hard and _splittable(child):
+            _collect(child, (*chain, child), out, hard)
         else:
             out.append((chain, child))
 
@@ -384,11 +448,13 @@ def _starts_section(el: etree._Element) -> bool:
 
 def _group(
     leaves: list[tuple[tuple[etree._Element, ...], etree._Element]],
+    soft: int,
+    hard: int,
 ) -> list[list[tuple[tuple[etree._Element, ...], etree._Element]]]:
     groups, current, size = [], [], 0
     for chain, leaf in leaves:
         n = _size(leaf)
-        if current and (size + n > _HARD or (size >= _SOFT and _starts_section(leaf))):
+        if current and (size + n > hard or (size >= soft and _starts_section(leaf))):
             groups.append(current)
             current, size = [], 0
         current.append((chain, leaf))
@@ -445,7 +511,9 @@ def _find_tag(opf: str, tag: str, attr: str, value: str | None) -> re.Match[str]
         rf"<(?P<prefix>(?:[\w.-]+:)?){tag}\b[^>]*?\b{attr}\s*=\s*([\"']){re.escape(value)}\2"
         rf"[^>]*?(?:/>|>\s*</(?P=prefix){tag}\s*>)"
     )
-    return re.search(pattern, opf, re.S)
+    # same length, comments blanked: a commented-out entry must not be the one found
+    masked = re.sub(r"<!--.*?-->", lambda m: " " * len(m.group(0)), opf, flags=re.S)
+    return re.search(pattern, masked, re.S)
 
 
 def _insert_after(text: str, match: re.Match[str] | None, lines: list[str]) -> str:

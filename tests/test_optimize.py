@@ -8,7 +8,7 @@ import pytest
 from lxml import etree
 
 from glafka.core.errors import GlafkaError, MetadataError
-from glafka.core.optimize import LIMIT, needs_optimizing, optimize, oversized, splittable
+from glafka.core.optimize import LIMIT, needs_optimizing, optimize, oversized, split_verdict
 
 XHTML = "http://www.w3.org/1999/xhtml"
 OPF = "{http://www.idpf.org/2007/opf}"
@@ -271,7 +271,7 @@ def test_nothing_written_when_it_cannot_be_cut(tmp_path, body):
     book = make_book(tmp_path / "b.epub", big_body=body)
     before = book.read_bytes()
 
-    assert needs_optimizing(book) and not splittable(book)  # still too big, but
+    assert needs_optimizing(book) and not cuttable(book)  # still too big, but
     assert optimize(book) == 0
     assert book.read_bytes() == before
 
@@ -398,9 +398,8 @@ def test_a_book_that_cannot_be_split_is_not_touched(tmp_path, library):
     book = outcome.results[0].book
     trashed = []
 
-    assert outcome.optimized == 0 and outcome.optimize_error is None
-    with pytest.raises(GlafkaError, match="split"):
-        library.optimize_book(book.id, trashed.append)
+    assert outcome.optimized == 0 and "split" in outcome.optimize_error  # listed, then reported
+    assert library.optimize_book(book.id, trashed.append).files == book.files  # known: no-op
     assert trashed == []
 
 
@@ -451,9 +450,10 @@ def test_a_whole_paragraph_book_is_not_offered_at_import_and_may_go_to_the_trash
     removed = []
 
     plan = library.plan_import([whole])
-    assert plan.slow == [] and not splittable(whole)  # too big, but nothing to cut
+    assert plan.slow == [whole] and not cuttable(whole)  # quick check lists it; can't cut
     [outcome] = list(library.run_import(plan, removed.append, optimize=True))
 
+    assert outcome.optimize_error and outcome.optimized == 0  # summary: could not optimize
     assert removed == [whole]  # optimizing could not help, so the usual rule applies
     file = outcome.results[0].book.files[0]
     assert library.slow_size(file) == 0  # tried while importing, found uncuttable, recorded
@@ -461,8 +461,8 @@ def test_a_whole_paragraph_book_is_not_offered_at_import_and_may_go_to_the_trash
 
 def test_once_found_unsplittable_a_file_is_no_longer_flagged(tmp_path, library):
     whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>")
-    [outcome] = list(library.run_import(library.plan_import([whole])))
-    book = outcome.results[0].book
+    book = library.import_file(whole).book  # no plan, like a book from before 0.4.0
+    assert library.slow_size(book.files[0]) > 0
 
     with pytest.raises(GlafkaError, match="split"):
         library.optimize_book(book.id, lambda _p: None)
@@ -484,3 +484,582 @@ def test_files_with_read_along_audio_are_left_alone(tmp_path):
 
     assert not needs_optimizing(book)
     assert optimize(book) == 0
+
+
+# Review fixes (PR #6)
+
+
+def test_old_style_name_anchors_follow_their_paragraph(tmp_path):
+    body = paragraphs(400).replace('<p id="p390"', '<a name="old390"></a><p id="p390"')
+    book = make_book(tmp_path / "b.epub", big_body=f"<section>{body}</section>")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/toc.ncx"] = files["OEBPS/toc.ncx"].replace(b"#h300", b"#old390")
+    rebuild(book, files)
+
+    optimize(book)
+
+    with zipfile.ZipFile(book) as zf:
+        target = re.search(r'src="Text/([^"#]+)#old390"', zf.read("OEBPS/toc.ncx").decode())
+        holder = next(n for n in parts_of(zf) if b'name="old390"' in zf.read(n))
+    assert "OEBPS/Text/" + target.group(1).replace("%20", " ") == holder != f"OEBPS/{BIG}"
+
+
+def test_a_big_head_still_gives_parts_under_the_limit(tmp_path):
+    style = "<style>" + ".c { color: red }\n" * 6000 + "</style>"  # about 108 KB
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files[f"OEBPS/{BIG}"] = files[f"OEBPS/{BIG}"].replace(b"</head>", style.encode() + b"</head>")
+    rebuild(book, files)
+
+    optimize(book)
+
+    assert not needs_optimizing(book)
+
+
+def test_the_dry_run_covers_relinking_too(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].decode().encode("utf-16")
+    rebuild(book, files)
+
+    assert needs_optimizing(book) and not cuttable(book)
+    with pytest.raises(MetadataError):
+        optimize(book)
+
+
+def test_uncuttable_books_are_known_from_the_import_on(tmp_path, library):
+    whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>")
+
+    [outcome] = list(library.run_import(library.plan_import([whole])))  # not optimizing
+
+    assert library.slow_size(outcome.results[0].book.files[0]) == 0
+
+
+def test_a_book_still_slow_after_optimizing_is_not_offered_again(tmp_path, library):
+    body = f"<section>{paragraphs(300)}<p id='huge'>{PARA * 180}</p></section>"
+    [outcome] = list(
+        library.run_import(library.plan_import([make_book(tmp_path / "s.epub", big_body=body)]))
+    )
+    book = library.optimize_book(outcome.results[0].book.id, lambda p: p.unlink())
+
+    assert needs_optimizing(Path(book.files[0].file_path))  # the huge paragraph is still big
+    assert library.slow_size(book.files[0]) == 0  # but nothing more can be done
+
+
+def test_a_failing_optimize_is_remembered(tmp_path, library):
+    book_path = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book_path) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].decode().encode("utf-16")
+    rebuild(book_path, files)
+    book = library.import_file(book_path).book  # no plan: nothing checked yet
+
+    with pytest.raises(MetadataError):
+        library.optimize_book(book.id, lambda p: p.unlink())
+
+    assert library.slow_size(library.get_book_by_id(book.id).files[0]) == 0
+
+
+def test_optimizing_an_optimized_book_is_quietly_nothing(tmp_path, library):
+    [outcome] = list(library.run_import(library.plan_import([make_book(tmp_path / "s.epub")])))
+    book_id = outcome.results[0].book.id
+    first = library.optimize_book(book_id, lambda p: p.unlink())
+    trashed = []
+
+    again = library.optimize_book(book_id, trashed.append)  # e.g. a double click
+
+    assert trashed == [] and again.files[0].sha256 == first.files[0].sha256
+
+
+def test_the_imported_book_shows_its_optimized_file(tmp_path, library):
+    [outcome] = list(
+        library.run_import(library.plan_import([make_book(tmp_path / "s.epub")]), optimize=True)
+    )
+    file = outcome.results[0].book.files[0]
+
+    assert file.file_size == Path(file.file_path).stat().st_size
+    assert file.sha256 == compute(Path(file.file_path))
+
+
+def test_each_slow_file_gets_one_dry_run(tmp_path, library, monkeypatch):
+    import glafka.core.importer as importer
+
+    calls = []
+    real = importer.split_verdict
+    monkeypatch.setattr(importer, "split_verdict", lambda p: calls.append(p) or real(p))
+    slow = make_book(tmp_path / "slow.epub")
+
+    plan = library.plan_import([slow])
+    assert calls == []  # the search stays quick: no dry runs there
+    [outcome] = list(library.run_import(plan, lambda p: None))  # move on, no optimize
+
+    assert calls == [Path(outcome.results[0].book.files[0].file_path)]  # once, on the copy
+
+
+def rebuild(book, files):
+    with zipfile.ZipFile(book, "w") as zf:
+        zf.writestr(zipfile.ZipInfo("mimetype"), files.pop("mimetype"))
+        for name, data in files.items():
+            zf.writestr(name, data, zipfile.ZIP_DEFLATED)
+
+
+# Second review round (PR #6)
+
+
+def broken_epubs(folder):
+    no_opf = folder / "no-opf.epub"
+    with zipfile.ZipFile(no_opf, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+    garbled = make_book(folder / "garbled.epub", title="Garbled")
+    data = bytearray(garbled.read_bytes())
+    start = data.find(b"Text/the book.xhtml") + 200  # inside the big chapter's compressed data
+    data[start : start + 400] = bytes(400)
+    garbled.write_bytes(bytes(data))
+    return no_opf, garbled
+
+
+def test_broken_epubs_are_never_slow_and_never_stop_an_import(tmp_path, library):
+    drop = tmp_path / "drop"
+    drop.mkdir()
+    no_opf, garbled = broken_epubs(drop)
+    good = make_book(drop / "good.epub", big_body=paragraphs(20), title="Good One")
+
+    assert not needs_optimizing(no_opf)
+    assert needs_optimizing(garbled) and not cuttable(garbled)  # sizes fine, text unreadable
+    plan = library.plan_import([drop])  # used to raise for the file with no OPF
+    outcomes = list(library.run_import(plan, optimize=True))
+
+    assert plan.files == sorted([no_opf, garbled, good])
+    assert plan.slow == [garbled]  # the quick check only reads sizes
+    assert any(o.path == good and o.results for o in outcomes)
+    assert next(o for o in outcomes if o.path == garbled).optimize_error  # reported, not fatal
+
+
+def test_a_failure_after_importing_one_book_does_not_stop_the_rest(tmp_path, library, monkeypatch):
+    import sqlite3
+
+    first = make_book(tmp_path / "first.epub", title="First")
+    second = make_book(tmp_path / "second.epub", title="Second")
+    real = library.db.update_file_content
+    calls = []
+
+    def locked_once(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args)
+
+    monkeypatch.setattr(library.db, "update_file_content", locked_once)
+
+    outcomes = list(library.run_import(library.plan_import([first, second]), optimize=True))
+
+    assert [o.path for o in outcomes] == [first, second]
+    assert outcomes[0].optimized == 0 and "locked" in outcomes[0].optimize_error
+    copy = Path(outcomes[0].results[0].book.files[0].file_path)
+    assert needs_optimizing(copy)  # not swapped: file and database still agree
+    assert outcomes[1].optimized == 1
+
+
+def test_svg_and_absolute_links_follow_too(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].replace(
+        b"</body>",
+        b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        b'<a xlink:href="the%20book.xhtml#p391"><text>fig</text></a></svg>'
+        b'<p><a href="/OEBPS/Text/the%20book.xhtml#p392">abs</a></p></body>',
+    )
+    rebuild(book, files)
+
+    optimize(book)
+
+    with zipfile.ZipFile(book) as zf:
+        small = zf.read("OEBPS/Text/small.xhtml").decode()
+        holder = {i: n.removeprefix("OEBPS/Text/") for n in parts_of(zf) for i in ids_in(zf, n)}
+    svg = re.search(r'xlink:href="([^"#]+)#p391"', small).group(1).replace("%20", " ")
+    absolute = re.search(r'href="/OEBPS/Text/([^"#]+)#p392"', small).group(1).replace("%20", " ")
+    assert svg == holder["p391"] != "the book.xhtml" and absolute == holder["p392"]
+
+
+def test_a_text_file_without_extension_in_a_dotted_folder(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Te.xt/chapter"] = files.pop(f"OEBPS/{BIG}").replace(
+        b"the%20book.xhtml#", b"chapter#"
+    )
+    for name in ("OEBPS/content.opf", "OEBPS/nav.xhtml", "OEBPS/toc.ncx"):
+        files[name] = files[name].replace(b"Text/the%20book.xhtml", b"Te.xt/chapter")
+    files["OEBPS/Text/small.xhtml"] = files["OEBPS/Text/small.xhtml"].replace(
+        b"the%20book.xhtml", b"../Te.xt/chapter"
+    )
+    rebuild(book, files)
+
+    optimize(book)
+
+    with zipfile.ZipFile(book) as zf:
+        names = zf.namelist()
+        ncx = zf.read("OEBPS/toc.ncx").decode()
+    assert "OEBPS/Te.xt/chapter_split002" in names
+    assert not [n for n in names if "_split" in n and not n.startswith("OEBPS/Te.xt/chapter_")]
+    assert re.search(r'src="Te\.xt/(chapter_split\d+)#h300"', ncx)
+
+
+def test_a_queued_second_optimize_changes_nothing_quietly(tmp_path, library):
+    body = f"<section>{paragraphs(300)}<p id='huge'>{PARA * 180}</p></section>"
+    path = make_book(tmp_path / "s.epub", big_body=body)
+    [outcome] = list(library.run_import(library.plan_import([path])))
+    first = library.optimize_book(outcome.results[0].book.id, lambda p: p.unlink())
+    trashed = []
+
+    again = library.optimize_book(first.id, trashed.append)  # still big, known uncuttable
+
+    assert trashed == [] and again.files[0].sha256 == first.files[0].sha256
+
+
+def test_one_chapter_that_fails_the_check_does_not_block_the_others(tmp_path, monkeypatch):
+    import glafka.core.optimize as opt
+
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/second.xhtml"] = page(f"<section>{paragraphs(300, 1000)}</section>").encode()
+    files["OEBPS/content.opf"] = (
+        files["OEBPS/content.opf"]
+        .replace(
+            b'<item id="css"',
+            b'<item id="second" href="Text/second.xhtml" media-type="application/xhtml+xml"/>\n'
+            b'    <item id="css"',
+        )
+        .replace(b'<itemref idref="big"/>', b'<itemref idref="big"/><itemref idref="second"/>')
+    )
+    rebuild(book, files)
+    real = opt._check_same_text
+
+    def odd_first(root, htmls, name):
+        if name.endswith("the book.xhtml"):
+            raise MetadataError(f"Splitting {name} would change its text; left unchanged")
+        real(root, htmls, name)
+
+    monkeypatch.setattr(opt, "_check_same_text", odd_first)
+
+    assert optimize(book) >= 2
+    with zipfile.ZipFile(book) as zf:
+        assert any(n.startswith("OEBPS/Text/second_split") for n in zf.namelist())
+        assert not any(n.startswith("OEBPS/Text/the book_split") for n in zf.namelist())
+
+
+def test_a_calibre_folder_is_listed_by_the_epub_that_gets_imported(tmp_path, library):
+    from test_importer import make_calibre_book
+
+    calibre = tmp_path / "Calibre"
+    calibre.mkdir()
+    (calibre / "metadata.db").write_bytes(b"")
+    slow = make_book(tmp_path / "z.epub").read_bytes()
+    book_dir = make_calibre_book(calibre, "Iida Turpeinen", "Έμβια όντα", {"epub": slow})
+    small = make_book(tmp_path / "s.epub", big_body=paragraphs(20)).read_bytes()
+    (book_dir / "aa-first.epub").write_bytes(small)  # sorts first, so it is the one imported
+
+    assert library.plan_import([calibre]).slow == []  # only the first EPUB is imported
+    (book_dir / "aa-first.epub").rename(book_dir / "aa-first.txt")
+    (book_dir / "Έμβια όντα - Iida Turpeinen.epub").rename(book_dir / "Book.EPUB")
+    assert library.plan_import([calibre]).slow == [book_dir]  # capitals count too
+
+
+# Third review round (PR #6)
+
+
+def test_would_replace_only_the_copy_at_the_path_a_send_writes(tmp_path, library):
+    from glafka.core.models import Destination, DeviceCopy
+    from glafka.core.send import device_path
+
+    usb = Destination(id="usb", name="Era Lite", volume_uuid="1A2B", books_folder="Books")
+    library.add_destination(usb)
+    book = library.import_file(make_book(tmp_path / "s.epub", title="Slow")).book
+
+    assert not library.would_replace(book.id, usb)
+    library.db.add_device_copy(DeviceCopy("usb", book.id, "Books/Elsewhere/old name.epub"))
+    assert not library.would_replace(book.id, usb)  # a send writes somewhere else
+    library.db.add_device_copy(DeviceCopy("usb", book.id, str(device_path(book, "epub", "Books"))))
+    assert library.would_replace(book.id, usb)
+
+
+def test_a_chapter_with_its_own_entities_stays_whole(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files[f"OEBPS/{BIG}"] = (
+        files[f"OEBPS/{BIG}"]
+        .replace(b"<!DOCTYPE html>", b'<!DOCTYPE html [<!ENTITY pub "Ikaros">]>')
+        .replace(b'<p id="p5" class="text">', b'<p id="p5" class="text">&pub; ')
+    )
+    rebuild(book, files)
+    before = book.read_bytes()
+
+    assert optimize(book) == 0 and book.read_bytes() == before
+
+
+def test_a_commented_out_spine_entry_does_not_catch_the_parts(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/content.opf"] = files["OEBPS/content.opf"].replace(
+        b"<spine", b'<!-- <itemref idref="big"/> -->\n  <spine'
+    )
+    rebuild(book, files)
+
+    added = optimize(book)
+
+    with zipfile.ZipFile(book) as zf:
+        assert len(spine(zf)) == 2 + added  # every part is in the real spine
+
+
+def test_if_the_swap_fails_the_optimized_file_is_kept(tmp_path, library, monkeypatch):
+    import glafka.core.library as library_module
+
+    book = library.import_file(make_book(tmp_path / "s.epub")).book
+    path = Path(book.files[0].file_path)
+    real = library_module.os.replace
+
+    def broken(src, dst):
+        if str(src).endswith(".optimized"):
+            raise OSError("read-only file system")
+        return real(src, dst)
+
+    monkeypatch.setattr(library_module.os, "replace", broken)
+
+    with pytest.raises(GlafkaError, match="restore it from there"):
+        library.optimize_book(book.id, lambda p: p.unlink())
+    assert path.with_name(f".{path.name}.optimized").exists()
+    assert library.get_book_by_id(book.id).files[0].sha256 == book.files[0].sha256
+
+
+def test_a_missing_or_broken_chapter_does_not_block_the_others(tmp_path):
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files["OEBPS/Text/second.xhtml"] = page(f"<section>{paragraphs(300, 1000)}</section>").encode()
+    files["OEBPS/content.opf"] = (
+        files["OEBPS/content.opf"]
+        .replace(
+            b'<item id="css"',
+            b'<item id="second" href="Text/second.xhtml" media-type="application/xhtml+xml"/>\n'
+            b'    <item id="gone" href="Text/gone.xhtml" media-type="application/xhtml+xml"/>\n'
+            b'    <item id="css"',
+        )
+        .replace(
+            b'<itemref idref="big"/>',
+            b'<itemref idref="gone"/><itemref idref="big"/><itemref idref="second"/>',
+        )
+    )
+    files[f"OEBPS/{BIG}"] = files[f"OEBPS/{BIG}"].replace(b"</section>", b"")  # not well-formed
+    rebuild(book, files)
+
+    assert optimize(book) >= 2
+    with zipfile.ZipFile(book) as zf:
+        assert any(n.startswith("OEBPS/Text/second_split") for n in zf.namelist())
+
+
+def test_every_result_of_an_optimized_calibre_book_shows_the_new_file(tmp_path, library):
+    from test_importer import make_calibre_book
+
+    calibre = tmp_path / "Calibre"
+    calibre.mkdir()
+    (calibre / "metadata.db").write_bytes(b"")
+    slow = make_book(tmp_path / "c.epub").read_bytes()
+    make_calibre_book(calibre, "Iida Turpeinen", "Έμβια όντα", {"epub": slow, "pdf": b"%PDF-1.4"})
+
+    [outcome] = list(library.run_import(library.plan_import([calibre]), optimize=True))
+
+    current = library.get_book_by_id(outcome.results[0].book.id).files
+    assert len(outcome.results) == 2 and all(r.book.files == current for r in outcome.results)
+
+
+# Fourth review round (PR #6)
+
+
+def test_a_read_error_is_not_cannot_split(tmp_path, monkeypatch):
+    import glafka.core.optimize as opt
+
+    book = make_book(tmp_path / "b.epub")
+    assert opt.split_verdict(book) is True
+    assert (
+        opt.split_verdict(make_book(tmp_path / "w.epub", big_body=f"<p>{PARA * 200}</p>")) is False
+    )
+
+    def flaky(*_a, **_k):
+        raise OSError("Input/output error")
+
+    monkeypatch.setattr(opt.zipfile, "ZipFile", flaky)
+    assert opt.split_verdict(book) is None  # unknown: try another time
+
+
+def test_dont_optimize_never_marks_a_book_on_a_read_error(tmp_path, library, monkeypatch):
+    import glafka.core.importer as importer
+
+    slow = make_book(tmp_path / "slow.epub")
+    monkeypatch.setattr(importer, "split_verdict", lambda _p: None)  # the copy can't be read now
+
+    [outcome] = list(library.run_import(library.plan_import([slow])))
+
+    assert library.slow_size(outcome.results[0].book.files[0]) > 0  # still offered later
+    assert outcome.optimize_error is None  # nothing was asked to be optimized
+
+
+def test_a_file_outside_the_library_is_not_offered(tmp_path, library):
+    import shutil
+
+    book = library.import_file(make_book(tmp_path / "s.epub")).book
+    outside = tmp_path / "elsewhere.epub"
+    shutil.copy(book.files[0].file_path, outside)
+    library.db.move_book_files(book.id, {book.files[0].id: str(outside)}, book.cover_path)
+
+    file = library.get_book_by_id(book.id).files[0]
+    assert Path(file.file_path).resolve() == outside and library.slow_size(file) == 0
+
+
+def test_a_re_dropped_original_goes_only_if_the_library_cannot_use_it(tmp_path, library):
+    whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>", title="Whole")
+    slow = make_book(tmp_path / "slow.epub", title="Slow")
+    list(library.run_import(library.plan_import([whole, slow]), optimize=True))
+    removed = []
+
+    outcomes = list(library.run_import(library.plan_import([whole, slow]), removed.append))
+
+    assert removed == [whole]  # identical copy that can never be optimized: may go
+    kept = next(o for o in outcomes if o.path == slow)
+    assert kept.kept_as_bought and slow.exists()  # optimized in the library: told, kept
+
+
+def test_an_unreadable_calibre_folder_fails_alone(tmp_path, library):
+    import os
+
+    from test_importer import make_calibre_book
+
+    calibre = tmp_path / "Calibre"
+    calibre.mkdir()
+    (calibre / "metadata.db").write_bytes(b"")
+    good = make_calibre_book(
+        calibre, "A", "Good", {"epub": make_book(tmp_path / "g.epub").read_bytes()}
+    )
+    locked = make_calibre_book(calibre, "B", "Locked", {"epub": b"x"})
+    os.chmod(locked, 0o311)  # can be entered, not listed
+    try:
+        plan = library.plan_import([calibre])
+        outcomes = list(library.run_import(plan))
+    finally:
+        os.chmod(locked, 0o755)
+
+    assert good in plan.calibre_books and locked in plan.calibre_books
+    assert next(o for o in outcomes if o.path == good).results
+    assert next(o for o in outcomes if o.path == locked).error
+
+
+def test_a_busy_database_leaves_the_book_as_it_was(tmp_path, library, monkeypatch):
+    import sqlite3
+
+    book = library.import_file(make_book(tmp_path / "s.epub")).book
+    real = library.db.update_file_content
+    calls = []
+
+    def locked_once(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args)
+
+    monkeypatch.setattr(library.db, "update_file_content", locked_once)
+    trashed = []
+
+    with pytest.raises(sqlite3.OperationalError):
+        library.optimize_book(book.id, trashed.append)
+
+    path = Path(book.files[0].file_path)
+    assert trashed == [] and needs_optimizing(path) and not list(path.parent.glob(".*"))
+    library.optimize_book(book.id, lambda p: p.unlink())  # and it works the next time
+    assert not needs_optimizing(path)
+
+
+def test_a_known_uncuttable_file_is_not_listed_again(tmp_path, library):
+    whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>")
+    [outcome] = list(library.run_import(library.plan_import([whole]), optimize=True))
+    library.delete_book(outcome.results[0].book.id)
+
+    assert library.plan_import([whole]).slow == []
+
+
+def test_dont_optimize_reports_no_optimize_failure(tmp_path, library, monkeypatch):
+    import sqlite3
+
+    whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>", title="Whole")
+    other = make_book(tmp_path / "other.epub", big_body=paragraphs(20), title="Other")
+
+    def locked(_sha):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(library.db, "mark_unsplittable", locked)
+
+    outcomes = list(library.run_import(library.plan_import([whole, other])))  # Don't Optimize
+
+    assert [o.path for o in outcomes] == [whole, other]
+    assert all(o.optimize_error is None for o in outcomes)
+
+
+def cuttable(epub):
+    return split_verdict(epub) is True
+
+
+# Fifth review round (PR #6)
+
+
+def test_nbsp_from_the_xhtml_11_header_does_not_stop_splitting(tmp_path):
+    header = (
+        b'<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" '
+        b'"http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">'
+    )
+    book = make_book(tmp_path / "b.epub")
+    with zipfile.ZipFile(book) as zf:
+        files = {n: zf.read(n) for n in zf.namelist()}
+    files[f"OEBPS/{BIG}"] = (
+        files[f"OEBPS/{BIG}"]
+        .replace(b"<!DOCTYPE html>", header)
+        .replace(b'<p id="p390" class="text">', b'<p id="p390" class="text">a&nbsp;b ')
+    )
+    rebuild(book, files)
+
+    assert optimize(book) >= 2
+
+    with zipfile.ZipFile(book) as zf:
+        holder = next(zf.read(n) for n in parts_of(zf) if b'id="p390"' in zf.read(n))
+    assert b"a&nbsp;b" in holder and b"XHTML 1.1" in holder  # header kept, so it still means it
+
+
+def test_a_file_that_cannot_be_fingerprinted_is_left_off_the_list(tmp_path, library, monkeypatch):
+    import glafka.core.importer as importer
+
+    slow = make_book(tmp_path / "slow.epub")
+
+    def unreadable(_path):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr(importer, "compute_sha256", unreadable)
+
+    plan = library.plan_import([slow])  # used to stop the whole search
+
+    assert plan.files == [slow] and plan.slow == []
+
+
+def test_optimize_skips_files_known_to_be_uncuttable(tmp_path, library):
+    whole = make_book(tmp_path / "whole.epub", big_body=f"<p>{PARA * 200}</p>", title="Whole")
+    [first] = list(library.run_import(library.plan_import([whole]), optimize=True))
+    library.delete_book(first.results[0].book.id)
+    slow = make_book(tmp_path / "slow.epub", title="Slow")
+
+    outcomes = list(library.run_import(library.plan_import([whole, slow]), optimize=True))
+
+    assert next(o for o in outcomes if o.path == whole).optimize_error is None  # not tried
+    assert next(o for o in outcomes if o.path == slow).optimized == 1
