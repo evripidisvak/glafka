@@ -221,6 +221,17 @@ INSERT INTO email_pending (book_id, destination_id)
         AND h.at > COALESCE((SELECT MAX(last_checked) FROM destinations WHERE kind = 'usb'), '');
 """
 
+# send_as_is: books the user chose to send without optimizing; no warning for them again.
+# unsplittable: file contents optimizing could not cut; by hash, so a changed file is retried.
+_SCHEMA_V11 = """
+CREATE TABLE send_as_is (
+    book_id TEXT PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE
+);
+CREATE TABLE unsplittable (
+    sha256 TEXT PRIMARY KEY
+);
+"""
+
 MIGRATIONS: list[Migration] = [
     _SCHEMA_V1,
     _migrate_v2,
@@ -232,6 +243,7 @@ MIGRATIONS: list[Migration] = [
     _SCHEMA_V8,
     _SCHEMA_V9,
     _SCHEMA_V10,
+    _SCHEMA_V11,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -729,6 +741,22 @@ class Database:
         """(book id, destination id): emailed there, not found on a reader since."""
         rows = self.conn.execute("SELECT book_id, destination_id FROM email_pending")
         return {(book_id, destination_id) for book_id, destination_id in rows}
+
+    def set_send_as_is(self, book_id: str) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO send_as_is (book_id) VALUES (?)", (book_id,))
+
+    def sends_as_is(self, book_id: str) -> bool:
+        query = "SELECT 1 FROM send_as_is WHERE book_id = ?"
+        return self.conn.execute(query, (book_id,)).fetchone() is not None
+
+    def mark_unsplittable(self, sha256: str) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO unsplittable (sha256) VALUES (?)", (sha256,))
+
+    def is_unsplittable(self, sha256: str) -> bool:
+        query = "SELECT 1 FROM unsplittable WHERE sha256 = ?"
+        return self.conn.execute(query, (sha256,)).fetchone() is not None
 
     def remove_device_copies(
         self, destination_id: str, book_id: str, paths: list[str] | None = None

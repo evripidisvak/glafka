@@ -13,9 +13,10 @@ Glafka keeps your ebooks in one tidy library and gets them onto your e-reader, b
 - Edit details; edits are written back into EPUB files, and folders are renamed to match
 - Set a cover from any image file (or use the generated one); it goes into the EPUB too, so the reader shows it
 - Copy books to a USB e-reader in Calibre's folder layout, or email them (for example to Send-to-PocketBook)
+- Optimize EPUBs that e-readers open slowly (one huge text file split into smaller ones)
 - See which books are on your reader: it is checked each time you plug it in
 
-Early days: version 0.3. Converting between formats is not there yet. Developed and tested on Fedora with GNOME and a PocketBook reader.
+Early days: version 0.4. Converting between formats is not there yet. Developed and tested on Fedora with GNOME and a PocketBook reader.
 
 ## Install (Fedora, GNOME)
 

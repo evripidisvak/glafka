@@ -34,6 +34,7 @@ from glafka.core.metadata.epub_writer import write_epub_metadata
 from glafka.core.metadata.pdf import parse_pdf
 from glafka.core.models import (
     Book,
+    BookFile,
     BookFilter,
     BookSort,
     Destination,
@@ -42,6 +43,7 @@ from glafka.core.models import (
     HistoryAction,
     HistoryEntry,
 )
+from glafka.core.optimize import optimize, oversized
 from glafka.core.send import SendResult, send_to_usb
 
 log = logging.getLogger(__name__)
@@ -93,12 +95,15 @@ class LibraryManager:
         return import_files(paths, self.root_dir, self.db)
 
     def plan_import(self, paths: Iterable[Path]) -> ImportPlan:
-        return plan_import(paths, self.root_dir)
+        return plan_import(paths, self.root_dir, self.db)
 
     def run_import(
-        self, plan: ImportPlan, remove_original: RemoveOriginal | None = None
+        self,
+        plan: ImportPlan,
+        remove_original: RemoveOriginal | None = None,
+        optimize: bool = False,
     ) -> Iterator[ItemOutcome]:
-        return run_import(plan, self.root_dir, self.db, remove_original)
+        return run_import(plan, self.root_dir, self.db, remove_original, optimize)
 
     def import_calibre(self, calibre_root: Path, progress: ProgressCallback) -> ImportSummary:
         return import_calibre_library(calibre_root, self.root_dir, self.db, progress)
@@ -358,6 +363,47 @@ class LibraryManager:
 
     def emails_pending(self) -> set[tuple[str, str]]:
         return self.db.emails_pending()
+
+    def optimize_book(self, book_id: str, remove_current: RemoveOriginal) -> Book:
+        """Split the book's EPUB for e-readers; `remove_current` takes the file as it was
+        (the UI moves it to the Trash). Nothing changes unless all of it works."""
+        book = self.db.get_book_by_id(book_id)
+        if book is None:
+            raise NotFoundError(f"Book '{book_id}' not found")
+        file = next((f for f in book.files if f.format == "epub"), None)
+        if file is None or not self._inside_library(Path(file.file_path)):
+            raise GlafkaError(f"'{book.title}' has no EPUB in the library")
+        path = Path(file.file_path)
+        optimized = path.with_name(f".{path.name}.optimized")
+        try:
+            if not optimize(path, out=optimized):
+                self.db.mark_unsplittable(file.sha256)  # stop offering it
+                raise GlafkaError(f"'{book.title}' has no text file Glafka can split")
+            try:
+                remove_current(path)
+            except Exception as e:  # remover comes from the UI (GIO)
+                raise GlafkaError(f"Could not move {path.name} to the Trash: {e}") from e
+            os.replace(optimized, path)
+        finally:
+            optimized.unlink(missing_ok=True)
+        self.db.update_file_content(file.id, compute_sha256(path), path.stat().st_size)
+        updated = self.db.get_book_by_id(book_id)
+        if updated is None:
+            raise NotFoundError(f"Book '{book_id}' vanished while optimizing")
+        return updated
+
+    def slow_size(self, file: BookFile) -> int:
+        """Size of the text file that makes this EPUB slow on readers, or 0; files known to be
+        unsplittable count as 0, so nothing keeps offering what can't be done."""
+        if file.format != "epub" or self.db.is_unsplittable(file.sha256):
+            return 0
+        return oversized(Path(file.file_path))
+
+    def set_send_as_is(self, book_id: str) -> None:
+        self.db.set_send_as_is(book_id)
+
+    def sends_as_is(self, book_id: str) -> bool:
+        return self.db.sends_as_is(book_id)
 
     def forget_email(self, destination: Destination, book_id: str) -> None:
         """Mark as Removed for an emailed book that never showed up on the reader."""

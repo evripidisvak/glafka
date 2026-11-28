@@ -30,7 +30,7 @@ SVG = "http://www.w3.org/2000/svg"
 _SIZE = re.compile(r"(\d+(?:\.\d+)?)(px|%|)")
 XHTML = "http://www.w3.org/1999/xhtml"
 # HTML elements that may be written <br/>; any other empty element keeps its end tag
-_VOID = {
+VOID = {
     "area",
     "base",
     "br",
@@ -57,7 +57,7 @@ def write_epub_metadata(
     MetadataError if it can't or mustn't change (unreadable, DRM); untouched on failure."""
     try:
         with zipfile.ZipFile(epub) as zin:
-            _refuse_drm(zin)
+            refuse_drm(zin)
             opf_name = find_opf_path(zin)
             try:
                 package = etree.fromstring(zin.read(opf_name), _PARSER)
@@ -70,7 +70,7 @@ def write_epub_metadata(
             if cover is not None:
                 replace, add, used = _embed_cover(package, opf_name, zin, as_covers(cover))
             replace[opf_name] = _serialize(package)
-            _rewrite_zip(zin, epub, replace, add)
+            rewrite_zip(zin, epub, replace, add)
             return used
     except zipfile.BadZipFile as e:
         raise MetadataError(f"Not a valid EPUB: {e}") from e
@@ -96,7 +96,7 @@ def _append(parent: etree._Element, tag: str, **attributes: str) -> etree._Eleme
     return element
 
 
-def _refuse_drm(zin: zipfile.ZipFile) -> None:
+def refuse_drm(zin: zipfile.ZipFile) -> None:
     try:
         encryption = etree.fromstring(zin.read("META-INF/encryption.xml"), _PARSER)
     except KeyError:
@@ -106,11 +106,18 @@ def _refuse_drm(zin: zipfile.ZipFile) -> None:
         raise MetadataError("The EPUB is DRM-protected; it is left unchanged")
 
 
-def _rewrite_zip(
-    zin: zipfile.ZipFile, epub: Path, replace: dict[str, bytes], add: dict[str, bytes]
+def rewrite_zip(
+    zin: zipfile.ZipFile,
+    epub: Path,
+    replace: dict[str, bytes],
+    add: dict[str, bytes],
+    out: Path | None = None,
+    compress_added: bool = False,
 ) -> None:
-    """Every entry copied as is, except the ones in `replace`; then the new ones in `add`."""
-    tmp = epub.with_name(f".{epub.name}.{os.getpid()}.tmp")
+    """Every entry copied as is, except the ones in `replace`; then the new ones in `add`.
+    Written over `epub`, or to `out`; added entries stored unless `compress_added` (text)."""
+    target = out or epub
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
         with zipfile.ZipFile(tmp, "w") as zout:
             # EPUB rule: "mimetype" first, stored uncompressed, no extra field
@@ -130,9 +137,11 @@ def _rewrite_zip(
                     # Streamed, not read(): a 60 MB illustrated book must not sit in memory
                     with zin.open(info) as src, zout.open(entry, "w") as dst:
                         shutil.copyfileobj(src, dst)
-            for name, data in add.items():  # stored: images don't compress
-                zout.writestr(zipfile.ZipInfo(name, date_time=time.localtime()[:6]), data)
-        os.replace(tmp, epub)
+            for name, data in add.items():  # images don't compress; text does
+                entry = zipfile.ZipInfo(name, date_time=time.localtime()[:6])
+                entry.compress_type = zipfile.ZIP_DEFLATED if compress_added else zipfile.ZIP_STORED
+                zout.writestr(entry, data)
+        os.replace(tmp, target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -256,7 +265,7 @@ def _keep_end_tags(root: etree._Element) -> None:
         if not isinstance(element.tag, str) or len(element) or element.text is not None:
             continue
         namespace, _, local = element.tag.rpartition("}")
-        if namespace.lstrip("{") in ("", XHTML) and local not in _VOID:
+        if namespace.lstrip("{") in ("", XHTML) and local not in VOID:
             element.text = ""  # lxml then writes a start and an end tag
 
 

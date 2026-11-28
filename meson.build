@@ -1,6 +1,6 @@
 project(
   'glafka',
-  version: '0.3.1',
+  version: '0.4.0',
   meson_version: '>= 0.64.0',
   license: 'GPL-3.0-or-later',
 )
@@ -50,6 +50,7 @@ install_data(
     'glafka/core/library.py',
     'glafka/core/mail.py',
     'glafka/core/models.py',
+    'glafka/core/optimize.py',
     'glafka/core/send.py',
     'glafka/core/text.py',
     'glafka/core/metadata/__init__.py',

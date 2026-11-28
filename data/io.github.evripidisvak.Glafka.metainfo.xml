@@ -25,6 +25,18 @@
     <color type="primary" scheme_preference="dark">#1a5fb4</color>
   </branding>
   <releases>
+    <release version="0.4.0" date="2026-11-28">
+      <description>
+        <p>Books that e-readers open slowly are optimized.</p>
+        <ul>
+          <li>An EPUB whose text is one huge file is split into smaller files, so readers open it quickly; the text itself stays the same</li>
+          <li>On import, a list shows which books will be optimized; the original files stay where they are</li>
+          <li>Books already in the library: Optimize in the book details</li>
+          <li>Sending a book that would open slowly asks first: optimize it, or send it as it is</li>
+        </ul>
+        <p>The library database is upgraded on first start; older versions cannot open it after that.</p>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-11-15">
       <description>
         <p>See emailed books on their way to the reader.</p>
