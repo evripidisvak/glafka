@@ -15,6 +15,7 @@ from glafka.core.importer import (
     import_files,
     plan_import,
     run_import,
+    sanitize_component,
 )
 from glafka.core.models import BookFilter, BookSort
 
@@ -462,3 +463,75 @@ def test_plan_lists_a_file_once_even_if_reached_twice(tmp_path):
     plan = plan_import([epub, folder], tmp_path / "Books")
 
     assert plan.files == [epub]
+
+
+def test_same_greek_book_in_another_case_is_the_same_book(tmp_path, library):
+    library_dir, db = library
+    first = tmp_path / "Καζαντζάκης - Ο Καπετάν Μιχάλης.txt"
+    second = tmp_path / "ΚΑΖΑΝΤΖΑΚΗΣ - Ο ΚΑΠΕΤΑΝ ΜΙΧΑΛΗΣ.fb2"  # capitals drop the accents
+    first.write_text("a")
+    second.write_text("b")
+
+    import_file(first, library_dir, db)
+
+    assert import_file(second, library_dir, db).status is ImportStatus.FORMAT_ADDED
+
+
+def test_damaged_cover_does_not_lose_the_details(tmp_path, library):
+    epub = make_epub(tmp_path / "dl_1234.epub", "Hyperion", "Dan Simmons", cover=b"COVERBYTES")
+    raw = epub.read_bytes()
+    at = raw.index(b"COVERBYTES")
+    epub.write_bytes(raw[:at] + b"X" + raw[at + 1 :])  # its checksum no longer matches
+
+    book = import_file(epub, *library).book
+
+    assert (book.title, book.author) == ("Hyperion", "Dan Simmons")
+    assert book.cover_path is None
+
+
+@pytest.mark.parametrize("char", ["漢", "😀", "Ω", "a"])
+def test_long_names_fit_the_file_system_with_room_for_temporary_names(char):
+    name = sanitize_component(char * 90)
+
+    assert len(name) <= 80
+    assert len(f".{name} (12).epub.1234567.tmp".encode()) <= 255
+
+
+def test_file_name_without_a_title_part_uses_the_whole_name(tmp_path, library):
+    path = tmp_path / "Frank Herbert - .txt"
+    path.write_text("x")
+
+    assert import_file(path, *library).book.title.strip()
+
+
+def test_html_and_markdown_import_when_picked_but_not_from_a_folder(tmp_path, library):
+    library_dir, _db = library
+    page, notes = tmp_path / "in" / "Page.htm", tmp_path / "in" / "README.markdown"
+    page.parent.mkdir()
+    page.write_text("<p>x</p>")
+    notes.write_text("# x")
+    (page.parent / "Book.txt").write_text("x")
+
+    # a folder is full of pages and READMEs that are not books
+    assert [p.name for p in plan_import([page.parent], library_dir).files] == ["Book.txt"]
+    assert import_file(page, *library).format == "html"
+    assert import_file(notes, *library).format == "md"
+
+
+def test_titles_that_differ_in_accents_are_different_books(tmp_path, library):
+    """The second was skipped as already there; its original could go to the Trash."""
+    library_dir, db = library
+    first, second = tmp_path / "Ann - Πότε.txt", tmp_path / "Ann - Ποτέ.txt"
+    first.write_text("one")
+    second.write_text("two")
+    capitals = tmp_path / "ANN - ΠΟΤΕ.fb2"
+    capitals.write_text("three")
+
+    for path in (first, second, capitals):  # the capitals could be either: not guessed
+        assert import_file(path, library_dir, db).status is ImportStatus.IMPORTED
+
+
+def test_spaces_around_a_file_name_are_not_part_of_the_title(tmp_path, library):
+    book = tmp_path / "My Book .txt"
+    book.write_text("text")
+    assert import_file(book, *library).book.title == "My Book"

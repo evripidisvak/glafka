@@ -118,3 +118,29 @@ def test_jobs_run_one_at_a_time_in_order(tmp_path, worker):
     run_until(done)
 
     assert order == ["a start", "a end", "b start", "b end"]
+
+
+def test_shutdown_finishes_saves_but_not_other_jobs(tmp_path):
+    """Closing the window right after Save must not lose the write into the EPUB."""
+    worker = LibraryWorker()
+    ran: list[str] = []
+
+    def job(name, seconds=0.0):
+        def run(_library):
+            time.sleep(seconds)
+            ran.append(name)
+            yield name
+
+        return run
+
+    def submit(name, seconds=0.0, **options):
+        worker.submit(tmp_path, job(name, seconds), lambda _i: None, lambda _e: None, **options)
+
+    submit("running", 0.1)
+    submit("waiting import")
+    submit("save", must_finish=True)
+    time.sleep(0.03)
+    worker.shutdown()
+    worker._executor.shutdown(wait=True)
+
+    assert ran == ["running", "save"]

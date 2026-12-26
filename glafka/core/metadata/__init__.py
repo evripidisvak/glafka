@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 
-_MAX_SERIES_INDEX = 2**31 - 1
+MAX_SERIES_INDEX = 2**31 - 1
 
 
 @dataclass
@@ -52,7 +52,7 @@ def parse_series_index(raw: str) -> int | None:
         value = float(raw.strip())
     except ValueError:
         return None
-    if not math.isfinite(value) or value < 0 or value > _MAX_SERIES_INDEX:
+    if not math.isfinite(value) or value < 0 or value > MAX_SERIES_INDEX:
         return None
     if not value.is_integer():
         log.warning("Fractional series index %s truncated to %d", value, int(value))

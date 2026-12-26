@@ -1,6 +1,5 @@
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -8,11 +7,12 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk
 
 from glafka import APP_ID, __version__
 from glafka.core.config import AppConfig
+from glafka.core.convert import convertible_file
 from glafka.core.device import RemoveResult, ScanResult
 from glafka.core.errors import RECOVERABLE_ERRORS
 from glafka.core.grouping import GroupBy, group_books, sort_key
-from glafka.core.importer import ImportPlan, ImportResult, ImportStatus, ItemOutcome
-from glafka.core.library import FileSync, LibraryManager
+from glafka.core.importer import FILE_EXTENSIONS, ImportPlan, ImportStatus, ItemOutcome
+from glafka.core.library import Converted, FileSync, LibraryManager
 from glafka.core.models import (
     Book,
     BookFile,
@@ -24,13 +24,15 @@ from glafka.core.models import (
 )
 from glafka.core.optimize import oversized
 from glafka.core.send import SendResult, SendStatus, choose_format
-from glafka.ui import cover_image
+from glafka.core.text import matches
+from glafka.ui import cover_image, shortcuts
 from glafka.ui.book_card import create_book_card, create_book_row
 from glafka.ui.book_object import Badge, BookObject
-from glafka.ui.details_pane import DetailsPane, ReaderStatus
+from glafka.ui.details_pane import DetailsPane, Edits, ReaderStatus
 from glafka.ui.drives import DriveMonitor
 from glafka.ui.group_view import GroupView
 from glafka.ui.history_view import HistoryView, describe, details
+from glafka.ui.import_report import ImportTally, show_import_report
 from glafka.ui.job_progress import JobProgress
 from glafka.ui.preferences import (
     DestinationSettings,
@@ -38,9 +40,9 @@ from glafka.ui.preferences import (
     show_preferences_dialog,
 )
 from glafka.ui.secrets import lookup_password
-from glafka.ui.style import EMAILED_ICON, READER_ICON
+from glafka.ui.style import EMAILED_ICON, READER_ICON, TAG_ICON
 from glafka.ui.thumbnails import thumbnails
-from glafka.ui.trash import move_to_trash
+from glafka.ui.trash import can_trash, move_to_trash
 from glafka.ui.worker import Job, LibraryWorker
 
 log = logging.getLogger(__name__)
@@ -64,12 +66,18 @@ FIXED_ORDER = {
 # Categories shown as sections with a header per group, not as one grid
 GROUPED_CATEGORIES = {"Authors": GroupBy.AUTHOR, "Series": GroupBy.SERIES, "Tags": GroupBy.TAG}
 
+# Said on an empty page, by category
+EMPTY_CATEGORIES = {
+    "Series": ("No Series Yet", "Books with a series in their details show up here, in order."),
+    "Tags": ("No Tags Yet", "Books with tags in their details show up here."),
+}
+
 CATEGORIES = [
     ("All Books", "accessories-dictionary-symbolic"),
     ("Recently Added", "document-new-symbolic"),
     ("Authors", "avatar-default-symbolic"),
     ("Series", "media-playlist-consecutive-symbolic"),
-    ("Tags", "folder-saved-search-symbolic"),
+    ("Tags", TAG_ICON),
     ("On Reader", READER_ICON),
     ("History", "document-open-recent-symbolic"),
 ]
@@ -88,73 +96,23 @@ def _fill(holder: Gtk.Box, book_obj: BookObject, build: BuildWidget) -> None:
     holder.append(build(book_obj))
 
 
-@dataclass
-class _ImportTally:
-    total: int
-    done: int = 0
-    imported: int = 0
-    added: int = 0
-    failed: int = 0
-    skipped: list[ImportResult] = field(default_factory=list)
-    new_book_ids: set[str] = field(default_factory=set)  # a Calibre book's 2nd format isn't "added"
-    originals_trashed: int = 0
-    originals_kept: int = 0  # meant to be moved, but the Trash refused
-    optimized: int = 0
-    not_optimized: int = 0  # imported as they were
-    kept_as_bought: int = 0  # meant to be moved; their library copy is optimized
-
-    def summary(self, cancelled: bool, error: Exception | None) -> str:
-        """One toast line, e.g. "Imported 2 book(s), skipped 'X' (already in library)"."""
-        parts = []
-        if self.imported:
-            parts.append(f"imported {self.imported} book(s)")
-        if self.added:
-            parts.append(f"added {self.added} format(s) to existing books")
-        if len(self.skipped) == 1:
-            skip = self.skipped[0]
-            if skip.status is ImportStatus.FORMAT_EXISTS:
-                parts.append(
-                    f"skipped '{skip.book.title}' (already in library as {skip.format.upper()})"
-                )
-            else:
-                parts.append(f"skipped '{skip.book.title}' (already in library)")
-        elif self.skipped:
-            parts.append(f"skipped {len(self.skipped)} already in library")
-        if self.failed:
-            parts.append(f"{self.failed} failed")
-        if self.originals_trashed:
-            parts.append(f"moved {self.originals_trashed} original(s) to the Trash")
-        if self.originals_kept:
-            parts.append(f"{self.originals_kept} original(s) kept: could not move to the Trash")
-        if self.optimized:
-            parts.append(f"optimized {self.optimized} for e-readers")
-        if self.not_optimized:
-            parts.append(f"{self.not_optimized} could not be optimized")
-        if self.kept_as_bought:
-            parts.append(f"kept {self.kept_as_bought} original(s) as bought")
-        text = ", ".join(parts)
-
-        if error is not None:
-            prefix = f"Import stopped by an unexpected error ({error})"
-        elif cancelled and self.done < self.total:
-            prefix = f"Import cancelled after {self.done} of {self.total}"
-        else:
-            return text[:1].upper() + text[1:]
-        return f"{prefix}: {text}" if text else prefix
-
-
 class Window(Adw.ApplicationWindow):
     def __init__(self, **kwargs: object) -> None:
-        super().__init__(title="Glafka", default_width=1120, default_height=760, **kwargs)
+        config = AppConfig.load()
+        width, height = config.window_size or (1120, 760)
+        super().__init__(title="Glafka", default_width=width, default_height=height, **kwargs)
+        self.set_size_request(440, 294)  # the header bar just fits; breakpoints need a minimum
+        if config.maximized:
+            self.maximize()
         self.library: LibraryManager | None = None
         self.store = Gio.ListStore(item_type=BookObject)
         self.toast_overlay = Adw.ToastOverlay()
         self._search_text = ""
-        self._sort = AppConfig.load().sort
-        self._list_view = AppConfig.load().list_view
+        self._sort = config.sort
+        self._list_view = config.list_view
         if self._sort not in SORTS.values():
             self._sort = BookSort.TITLE_ASC
-        self._category = "All Books"
+        self._category = ""  # set when the first row is selected
         # Tile -> (bound book, its "changed" handler); disconnected on unbind as tiles recycle
         self._card_handlers: dict[Gtk.ListItem, tuple[BookObject, int]] = {}
         # (title, detail) shown instead of the grid while the library can't be used
@@ -171,6 +129,11 @@ class Window(Adw.ApplicationWindow):
         self._import_asking = False  # the optimize dialog is open: an import is on its way
         self._slow_sizes: dict[tuple[str, str], int] = {}  # (file id, sha256): no zip per redraw
         self._closing = False
+        self._asking_to_close = False
+        self._unsaved: dict[str, tuple[Edits, Adw.Toast]] = {}  # book id -> edits left behind
+        self._lasting_toasts: set[Adw.Toast] = set()  # up until the user answers or closes them
+        # Book id -> what to do once converted; a second click must not queue another
+        self._converting: dict[str, list[Callable[[], None]]] = {}
         self.connect("close-request", self._on_close_request)
         self._setup_ui()
 
@@ -183,7 +146,9 @@ class Window(Adw.ApplicationWindow):
             except OSError as e:
                 log.warning("Could not save config: %s", e)
 
-        root_split = Adw.NavigationSplitView(min_sidebar_width=220, max_sidebar_width=260)
+        self._root_split = root_split = Adw.NavigationSplitView(
+            min_sidebar_width=220, max_sidebar_width=260, show_content=True
+        )
         root_split.set_sidebar(self._build_sidebar())
 
         # Content: header, then grid with the details pane overlaid on the right
@@ -204,6 +169,8 @@ class Window(Adw.ApplicationWindow):
         header.pack_start(add_btn)
         menu = Gio.Menu()
         menu.append("Preferences", "win.preferences")
+        if shortcuts.available():
+            menu.append("Keyboard Shortcuts", "win.shortcuts")
         menu.append("About Glafka", "win.about")
         header.pack_end(
             Gtk.MenuButton(
@@ -233,9 +200,11 @@ class Window(Adw.ApplicationWindow):
             min_sidebar_width=340,
             max_sidebar_width=380,
             show_sidebar=False,
+            pin_sidebar=True,  # resizing the window never opens or closes it
         )
         self._details = DetailsPane(
-            on_save=self._on_save_details,
+            on_save=self._save_edits,
+            on_unsaved=self._keep_unsaved,
             on_close=lambda: self._overlay_split.set_show_sidebar(False),
             on_delete=self._confirm_delete,
             on_send=self._send,
@@ -245,7 +214,10 @@ class Window(Adw.ApplicationWindow):
             on_remove_cover=self._remove_cover,
             on_generated_cover=self._use_generated_cover,
             on_optimize=self._confirm_optimize,
+            on_convert=self._convert,
+            on_file_action=self._on_file_action,
             slow_size=self._slow_size,
+            is_converting=lambda book_id: book_id in self._converting,
         )
         self._overlay_split.set_sidebar(self._details.container)
         self.drive_monitor = DriveMonitor(on_change=self._on_destinations_changed)
@@ -255,10 +227,7 @@ class Window(Adw.ApplicationWindow):
             factory=self._book_factory(create_book_card),
             min_columns=2,
             max_columns=8,
-            margin_start=16,
-            margin_end=16,
-            margin_top=16,
-            margin_bottom=16,
+            css_classes=["book-grid"],  # its padding scrolls; a margin would cut the covers off
         )
         grid_scroll = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER, child=grid_view, vexpand=True
@@ -327,12 +296,20 @@ class Window(Adw.ApplicationWindow):
         root_split.set_content(Adw.NavigationPage(title="Books", child=content_view))
         self.toast_overlay.set_child(root_split)
         self.set_content(self.toast_overlay)
+        self._add_breakpoints()
 
         # Signals
         selection.connect("notify::selected-item", self._on_selection_changed)
         self._overlay_split.connect("notify::show-sidebar", self._on_details_visibility_changed)
         search_entry.connect("search-changed", self._on_search_changed)
+        search_entry.connect("stop-search", self._on_search_stopped)  # Escape
+        search_entry.set_key_capture_widget(root_split)  # not the window: dialogs are in there
+        # Typed elsewhere: take the focus, or Escape would not reach the entry
+        search_entry.connect("search-started", lambda entry: entry.grab_focus())
         self._sidebar_list.connect("row-selected", self._on_category_selected)
+        self._sidebar_list.connect(  # narrow window: from the list of categories to the books
+            "row-activated", lambda *_args: root_split.set_show_content(True)
+        )
         if (first_row := self._sidebar_list.get_row_at_index(0)) is not None:
             self._sidebar_list.select_row(first_row)
 
@@ -346,6 +323,7 @@ class Window(Adw.ApplicationWindow):
             ("search", self._search_entry.grab_focus),
             ("save-details", self._save_details),
             ("preferences", self.open_preferences),
+            ("shortcuts", self.open_shortcuts),
             ("about", self.open_about),
         ):
             action = Gio.SimpleAction.new(name, None)
@@ -359,6 +337,16 @@ class Window(Adw.ApplicationWindow):
 
         if is_first_run:
             GLib.idle_add(self._first_run_prompt)
+
+    def _add_breakpoints(self) -> None:
+        """Narrower: details slide over the books; narrower still: categories on their own page."""
+        medium = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 860sp"))
+        small = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 620sp"))
+        for point in (medium, small):  # only the last one that fits applies
+            point.add_setter(self._overlay_split, "collapsed", True)
+            self.add_breakpoint(point)
+        small.add_setter(self._root_split, "collapsed", True)
+        small.add_setter(self._search_entry, "width-request", 100)
 
     def _build_sidebar(self) -> Adw.NavigationPage:
         sidebar_view = Adw.ToolbarView()
@@ -379,11 +367,8 @@ class Window(Adw.ApplicationWindow):
 
     def _filter_func(self, item: BookObject, *_args: object) -> bool:
         book = item.book
-        query = self._search_text.lower()
-        if query and not (
-            query in book.title.lower()
-            or query in book.author.lower()
-            or (book.series is not None and query in book.series.lower())
+        if self._search_text and not matches(
+            self._search_text, book.title, book.author, book.series
         ):
             return False
         if self._category == "On Reader":
@@ -417,6 +402,7 @@ class Window(Adw.ApplicationWindow):
         book_obj = item.get_item()
         holder = item.get_child()
         _fill(holder, book_obj, build)
+        item.set_accessible_label(f"{book_obj.book.title}, {book_obj.book.author}")
         handler_id = book_obj.connect("changed", lambda obj: _fill(holder, obj, build))
         self._card_handlers[item] = (book_obj, handler_id)
 
@@ -430,23 +416,29 @@ class Window(Adw.ApplicationWindow):
 
     def _on_selection_changed(self, selection: Gtk.SingleSelection, _pspec: object) -> None:
         item = selection.get_selected_item()
-        self._details.set_book(item)
-        self._update_reader_status()
+        self._show_in_pane(item)
         self._overlay_split.set_show_sidebar(item is not None)
 
     def _on_details_visibility_changed(self, split: Adw.OverlaySplitView, _pspec: object) -> None:
         if not split.get_show_sidebar():
             # However the pane closed (button, click outside), unselect: the same tile can reopen it
             self._selection.set_selected(Gtk.INVALID_LIST_POSITION)
+            self._show_in_pane(None)  # grouped views have no selection; edits must not get lost
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         self._search_text = entry.get_text()
         self._filter.changed(Gtk.FilterChange.DIFFERENT)
         self._schedule_regroup()
         self._refresh_history()
+        self._update_view()  # still nothing found: the list doesn't change, the page's text does
+
+    def _on_search_stopped(self, entry: Gtk.SearchEntry) -> None:
+        entry.set_text("")
+        self._view_stack.child_focus(Gtk.DirectionType.TAB_FORWARD)
 
     def _on_category_selected(self, _list: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
-        if isinstance(row, Adw.ActionRow):
+        # Resizing the window can select the same row again: that must not close the details
+        if isinstance(row, Adw.ActionRow) and row.get_title() != self._category:
             self._category = row.get_title()
             self._update_sort_button()
             self._view_button.set_sensitive(self._category != "History")  # no grid/list there
@@ -545,36 +537,61 @@ class Window(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _show_details(self, book_obj: BookObject) -> None:
-        self._details.set_book(book_obj)
-        self._update_reader_status()
+        self._show_in_pane(book_obj)
         self._overlay_split.set_show_sidebar(True)
 
-    def _on_save_details(
-        self,
-        book_id: str,
-        title: str,
-        author: str,
-        series: str | None,
-        series_index: int | None,
-        description: str | None,
-        tags: list[str],
-    ) -> None:
+    def _show_in_pane(self, book_obj: BookObject | None) -> None:
+        shown = self._details.current_book
+        same = shown is not None and book_obj is not None and shown.book.id == book_obj.book.id
+        typed = self._details.edits() if same and self._details.has_unsaved_edits() else None
+        if typed is None or shown is not book_obj:
+            self._details.set_book(book_obj)
+        if typed is not None and shown is not book_obj:  # another object for the same book
+            self._details.restore(typed)
+        if book_obj is not None and (left := self._unsaved.pop(book_obj.book.id, None)):
+            edits, toast = left
+            toast.dismiss()
+            self._details.restore(edits)
+        self._update_reader_status()
+
+    def _keep_unsaved(self, edits: Edits, reason: str = "") -> None:
+        """Another book was opened over unsaved edits: offer to save them, or to go back."""
+
+        def save() -> None:
+            if failed := self._try_save(edits):  # e.g. a series index taken: offer them again
+                self._keep_unsaved(edits, failed)
+
+        def dismissed(toast: Adw.Toast) -> None:
+            if self._unsaved.get(edits.book_id, (None, None))[1] is toast:
+                del self._unsaved[edits.book_id]
+
+        text = f"Unsaved changes to '{edits.title}'"
+        toast = self._action_toast(f"{text}: {reason}" if reason else text, "Save", save)
+        toast.connect("dismissed", dismissed)
+        self._unsaved[edits.book_id] = (edits, toast)
+
+    def _save_edits(self, edits: Edits) -> bool:
+        reason = self._try_save(edits)
+        if reason:
+            self.toast(f"Failed to save: {reason}")
+        return not reason
+
+    def _try_save(self, edits: Edits) -> str:
+        """Why it failed; "" when saved."""
         if self.library is None:
-            return
+            return "no library is open"
         try:
-            self.library.update_metadata(
-                book_id, title, author, series, series_index, description, tags
-            )
+            self.library.update_metadata(*edits)
         except RECOVERABLE_ERRORS as e:
             log.error("Failed to update metadata: %s", e)
-            self.toast(f"Failed to save: {e}")
-            return
+            return str(e) or type(e).__name__
 
-        updated = self.library.get_book_by_id(book_id)
+        updated = self.library.get_book_by_id(edits.book_id)
         if updated is not None:
             self._refresh_book(updated)
-        self.toast(f"Saved changes for '{title}'")
-        self._sync_files(book_id)
+        self.toast(f"Saved changes for '{edits.title}'")
+        self._sync_files(edits.book_id)
+        return ""
 
     def _sync_files(self, book_id: str) -> None:
         """Write the saved metadata into the book's files and rename its folder, on the worker.
@@ -588,6 +605,7 @@ class Window(Adw.ApplicationWindow):
             lambda library: [library.sync_files(book_id)],
             on_item=lambda sync: self._on_files_synced(job, sync),
             on_done=lambda error: self._on_sync_failed(job, error) if error else None,
+            must_finish=True,  # saved is saved, also when the window closes right after
         )
 
     def _on_files_synced(self, job: Job, sync: FileSync) -> None:
@@ -645,12 +663,13 @@ class Window(Adw.ApplicationWindow):
     def _on_reloaded(self, job: Job, sync: FileSync) -> None:
         if not self._is_current(job) or sync.book is None:
             return
-        self._refresh_book(sync.book)
         shown = self._details.current_book
         if shown is not None and shown.book.id == sync.book.id:
+            # Before the grid: a search may not match the new title, which closes the pane
             shown.update(sync.book)  # grouped views may show another object for the same book
             self._details.set_book(shown)  # a reload refills every field, not just the cover
-            self._update_reader_status()
+        self._refresh_book(sync.book)
+        self._update_reader_status()
         text = f"Reloaded '{sync.book.title}' from its file"
         self.toast(f"{text}, but: {'; '.join(sync.problems)}" if sync.problems else text)
 
@@ -670,11 +689,14 @@ class Window(Adw.ApplicationWindow):
             return
         book = self.store.get_item(position).book
         formats = ", ".join(f.format.upper() for f in book.files) or "no files"
+        to_trash = all(can_trash(p) for f in book.files if (p := Path(f.file_path)).exists())
         dialog = Adw.AlertDialog(
             heading=f"Delete “{book.title}”?",
             body=(
-                f"Its files ({formats}) and cover are removed from the library folder. "
-                "The original files you imported from are not affected."
+                f"Its files ({formats}) and cover go to the Trash."
+                if to_trash
+                else f"Its files ({formats}) and cover are deleted permanently: "
+                "the library's drive has no Trash."
             ),
             default_response="cancel",
             close_response="cancel",
@@ -684,23 +706,28 @@ class Window(Adw.ApplicationWindow):
         dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.connect(
             "response",
-            lambda _d, response: self._delete_book(book_id) if response == "delete" else None,
+            lambda _d, response: (
+                self._delete_book(book_id, to_trash) if response == "delete" else None
+            ),
         )
         dialog.present(self)
 
-    def _delete_book(self, book_id: str) -> None:
+    def _delete_book(self, book_id: str, to_trash: bool) -> None:
         if self.library is None:
             return
         position = self._store_position(book_id)
         title = self.store.get_item(position).book.title if position is not None else book_id
         try:
-            leftovers = self.library.delete_book(book_id)
+            leftovers = self.library.delete_book(
+                book_id, move_to_trash if to_trash else Path.unlink
+            )
         except RECOVERABLE_ERRORS as e:
             log.error("Failed to delete %s: %s", book_id, e)
             self.toast(f"Could not delete '{title}': {e}")
             return
         shown = self._details.current_book
         if shown is not None and shown.book.id == book_id:
+            self._details.discard_edits()
             self._overlay_split.set_show_sidebar(False)  # grouped views have no selection to drop
         if position is not None:
             self.store.remove(position)
@@ -724,7 +751,10 @@ class Window(Adw.ApplicationWindow):
     # Actions
 
     def toast(self, text: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast(title=text, use_markup=False))
+        toast = Adw.Toast(title=text, use_markup=False)
+        if self._lasting_toasts:  # else it waits, maybe for ever; the lasting one comes back
+            toast.set_priority(Adw.ToastPriority.HIGH)
+        self.toast_overlay.add_toast(toast)
 
     def reload_books(self) -> None:
         if self.library is None:
@@ -768,7 +798,17 @@ class Window(Adw.ApplicationWindow):
 
     def _describe_no_results(self) -> None:
         page = self._no_results_page
-        if self._category == "On Reader" and not self._search_entry.get_text().strip():
+        page.set_icon_name("edit-find-symbolic")
+        query = self._search_text.strip()
+        if query:
+            page.set_title(f"No Results for “{query}”")
+            page.set_description("Try another title, author or series, or fewer words.")
+        elif self._category in EMPTY_CATEGORIES:
+            title, description = EMPTY_CATEGORIES[self._category]
+            page.set_icon_name(dict(CATEGORIES)[self._category])
+            page.set_title(title)
+            page.set_description(description)
+        elif self._category == "On Reader":
             has_usb = any(d.kind == "usb" for d in self._destinations)
             page.set_icon_name("media-removable-symbolic")
             page.set_title("No Books on Your Reader")
@@ -778,9 +818,8 @@ class Window(Adw.ApplicationWindow):
                 else "Add your reader in Preferences, Sending, then plug it in."
             )
         else:
-            page.set_icon_name("edit-find-symbolic")
-            page.set_title("No Matching Books")
-            page.set_description("No books match the search or this category.")
+            page.set_title("No Books Here")
+            page.set_description(None)
 
     def _save_details(self) -> None:
         if self._overlay_split.get_show_sidebar():
@@ -892,6 +931,7 @@ class Window(Adw.ApplicationWindow):
             lambda library: [library.set_cover(book_id, cover_image.LazyCovers(make()))],
             on_item=lambda sync: self._on_cover_set(job, sync),
             on_done=lambda error: self._on_cover_failed(job, error) if error else None,
+            must_finish=True,
         )
 
     def _on_cover_set(self, job: Job, sync: FileSync) -> None:
@@ -914,6 +954,7 @@ class Window(Adw.ApplicationWindow):
             lambda library: [library.remove_cover(book_id)],
             on_item=lambda book: self._on_cover_removed(job, book),
             on_done=lambda error: self._on_remove_failed(job, error) if error else None,
+            must_finish=True,  # as Set Cover: else the cover set before it comes back
         )
 
     def _on_remove_failed(self, job: Job, error: Exception) -> None:
@@ -926,9 +967,9 @@ class Window(Adw.ApplicationWindow):
             self.toast(f"'{book.title}' has a generated cover now")
 
     def open_import_dialog(self) -> None:
-        ebook_filter = Gtk.FileFilter(name="Ebook Files (*.epub, *.pdf, *.mobi)")
-        for pattern in ("*.epub", "*.pdf", "*.mobi", "*.azw3"):
-            ebook_filter.add_pattern(pattern)
+        ebook_filter = Gtk.FileFilter(name="Ebooks")
+        for extension in FILE_EXTENSIONS:
+            ebook_filter.add_suffix(extension)  # in capitals too, unlike a pattern
         filters = Gio.ListStore(item_type=Gtk.FileFilter)
         filters.append(ebook_filter)
         dialog = Gtk.FileDialog(title="Select Ebooks", filters=filters)
@@ -1049,7 +1090,7 @@ class Window(Adw.ApplicationWindow):
         """Tiles appear as each item finishes, then one summary toast."""
         assert self.library is not None
         items = plan.items
-        tally = _ImportTally(total=len(items))
+        tally = ImportTally(total=len(items))
         remove_original = move_to_trash if AppConfig.load().move_imported_files else None
         job = self.worker.submit(
             self.library.root_dir,
@@ -1061,45 +1102,36 @@ class Window(Adw.ApplicationWindow):
         self._progress.show(0, len(items), items[0].name)
 
     def _on_import_item(
-        self, job: Job, items: list[Path], tally: _ImportTally, outcome: ItemOutcome
+        self, job: Job, items: list[Path], tally: ImportTally, outcome: ItemOutcome
     ) -> None:
         if not self._is_current(job):
             return  # window closing, or another library opened since the job started
-        tally.done += 1
-        if outcome.error is not None:
-            tally.failed += 1
-        if outcome.original_removed:
-            tally.originals_trashed += 1
-        elif outcome.removal_error is not None:
-            tally.originals_kept += 1
-        tally.optimized += outcome.optimized
-        if outcome.optimize_error is not None:
-            tally.not_optimized += 1
-        if outcome.kept_as_bought:
-            tally.kept_as_bought += 1
+        tally.add(outcome)
         for result in outcome.results:
-            match result.status:
-                case ImportStatus.IMPORTED:
-                    self.store.append(BookObject(result.book))
-                    tally.imported += 1
-                    tally.new_book_ids.add(result.book.id)
-                case ImportStatus.FORMAT_ADDED:
-                    self._refresh_book(result.book)  # same book: update its tile, don't add one
-                    if result.book.id not in tally.new_book_ids:
-                        tally.added += 1
-                case ImportStatus.ALREADY_IN_LIBRARY | ImportStatus.FORMAT_EXISTS:
-                    tally.skipped.append(result)
+            if result.status is ImportStatus.IMPORTED:
+                self.store.append(BookObject(result.book))
+            elif result.status is ImportStatus.FORMAT_ADDED:
+                self._refresh_book(result.book)  # same book: update its tile, don't add one
         if tally.done < tally.total and not job.cancelled:
             self._progress.show(tally.done, tally.total, items[tally.done].name)
 
-    def _on_import_done(self, job: Job, tally: _ImportTally, error: Exception | None) -> None:
+    def _on_import_done(self, job: Job, tally: ImportTally, error: Exception | None) -> None:
         if self._import_job is job:
             self._import_job = None
         if self._closing:
             return
         self._progress.hide()
         self._slow_sizes.clear()  # files found uncuttable while importing
-        if self._is_current(job) and (summary := tally.summary(job.cancelled, error)):
+        if not self._is_current(job) or not (summary := tally.summary(job.cancelled, error)):
+            return
+        if tally.has_details():
+            self._action_toast(
+                summary,
+                "Details",
+                lambda: show_import_report(self, tally),
+                stays=tally.has_problems(),
+            )
+        else:
             self.toast(summary)
 
     def _is_current(self, job: Job) -> bool:
@@ -1110,10 +1142,80 @@ class Window(Adw.ApplicationWindow):
             self._import_job.cancel()
 
     def _on_close_request(self, _window: Adw.ApplicationWindow) -> bool:
+        return not self._ready_to_close()  # True: stay open
+
+    def request_close(self) -> None:
+        """Quit. Not close(): with a dialog open, that only closes the dialog."""
+        if self._ready_to_close():
+            self.destroy()
+
+    def _ready_to_close(self) -> bool:
+        """Stops the background work, unless there are edits to ask about first."""
+        unsaved = [edits for edits, _toast in self._unsaved.values()]
+        if self._details.has_unsaved_edits():
+            unsaved.append(self._details.edits())
+        if unsaved:
+            self._ask_before_closing(unsaved)
+            return False
+        self._stop_work()
+        return True
+
+    def _stop_work(self) -> None:
         self._closing = True
+        self._save_window_state()
         self.worker.shutdown()  # current file finishes; nothing after it
         thumbnails().shutdown()
-        return False  # let the window close
+
+    def _ask_before_closing(self, unsaved: list[Edits]) -> None:
+        if self._asking_to_close:
+            return
+        self._asking_to_close = True
+        titles = ", ".join(f"“{e.title}”" for e in unsaved)
+        dialog = Adw.AlertDialog(
+            heading="Save Changes?",
+            body=f"The details of {titles} have changes that are not saved.",
+            default_response="save",
+            close_response="cancel",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("discard", "Discard")
+        dialog.add_response("save", "Save")
+        dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+
+        def on_response(_dialog: Adw.AlertDialog, response: str) -> None:
+            self._asking_to_close = False
+            if response == "cancel":
+                return
+            if response == "save" and not all([self._save_edits(e) for e in unsaved]):
+                return  # a toast says what is wrong
+            self._forget_edits()
+            self._stop_work()  # answered: never ask again
+            self.destroy()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _forget_edits(self) -> None:
+        self._details.discard_edits()
+        for _edits, toast in list(self._unsaved.values()):
+            toast.dismiss()
+        self._unsaved.clear()
+
+    def _save_window_state(self) -> None:
+        if AppConfig.is_damaged():
+            return  # not worth replacing it: the user may be about to repair it
+        config = AppConfig.load()
+        config.maximized = self.is_maximized()
+        config.window_size = self.get_default_size()  # the size it has when not maximized
+        try:
+            config.save()
+        except OSError as e:
+            log.warning("Could not save the window size: %s", e)
+
+    def open_shortcuts(self) -> None:
+        if shortcuts.available():
+            shortcuts.show_shortcuts(self)
 
     def open_preferences(self) -> None:
         destinations = None
@@ -1368,6 +1470,140 @@ class Window(Adw.ApplicationWindow):
             text += f"; the copy in {', '.join(result.kept)} is still there"
         self.toast(text)
 
+    # Files of a book
+
+    def _on_file_action(self, book_id: str, fmt: str, action: str) -> None:
+        position = self._store_position(book_id)
+        if position is None:
+            return
+        book = self.store.get_item(position).book
+        file = next((f for f in book.files if f.format == fmt), None)
+        if file is None:
+            return
+        if action == "remove":
+            self._confirm_remove_format(book, file)
+            return
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(file.file_path))
+        open_it, finish = (
+            (launcher.launch, launcher.launch_finish)
+            if action == "open"
+            else (launcher.open_containing_folder, launcher.open_containing_folder_finish)
+        )
+
+        def done(_launcher: Gtk.FileLauncher, result: Gio.AsyncResult) -> None:
+            try:
+                finish(result)
+            except GLib.Error as e:
+                if not e.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.toast(f"Could not open {Path(file.file_path).name}: {e.message}")
+
+        open_it(self, None, done)
+
+    def _confirm_remove_format(self, book: Book, file: BookFile) -> None:
+        fmt = file.format.upper()
+        to_trash = can_trash(Path(file.file_path))
+        others = ", ".join(f.format.upper() for f in book.files if f is not file)
+        dialog = Adw.AlertDialog(
+            heading=f"Remove the {fmt} of “{book.title}”?",
+            body=(
+                (
+                    "The file goes to the Trash. "
+                    if to_trash
+                    else "The file is deleted permanently. "
+                )
+                + f"The book stays, with its {others}."
+            ),
+            default_response="cancel",
+            close_response="cancel",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("remove", "Remove")
+        dialog.set_response_appearance("remove", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def on_response(_dialog: Adw.AlertDialog, response: str) -> None:
+            if response == "remove":
+                self._remove_format(book.id, file.format, to_trash)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _remove_format(self, book_id: str, fmt: str, to_trash: bool) -> None:
+        """On the worker, in line with saves, which rewrite and move the same files."""
+        if self.library is None:
+            return
+        remove = move_to_trash if to_trash else Path.unlink
+
+        def removed(book: Book) -> None:
+            if self._is_current(job):
+                self._refresh_book(book)
+                self.toast(f"Removed the {fmt.upper()} of '{book.title}'")
+
+        def done(error: Exception | None) -> None:
+            if error is not None and self._is_current(job):
+                self.toast(str(error))
+
+        job = self.worker.submit(
+            self.library.root_dir,
+            lambda library: [library.remove_format(book_id, fmt, remove)],
+            on_item=removed,
+            on_done=done,
+            must_finish=True,  # confirmed by the user
+        )
+
+    def _convert(self, book_id: str, then: Callable[[], None] | None = None) -> None:
+        """An EPUB from the book's text file or PDF, on the worker (a long PDF takes a while);
+        `then` runs once it worked."""
+        if self.library is None:
+            return
+        if book_id in self._converting:
+            if then is not None:
+                self._converting[book_id].append(then)
+                self.toast("Sending it once the conversion is done")
+            return
+        book = self.library.get_book_by_id(book_id)
+        if then is not None and book is not None and any(f.format == "epub" for f in book.files):
+            then()  # converted since this was offered
+            return
+        self._converting[book_id] = [then] if then is not None else []
+        self._details.refresh_files()
+        if self._import_job is not None:
+            self.toast("Converting once the import is done")
+
+        def converted(result: Converted) -> None:
+            waiting = self._converting.pop(book_id, [])
+            if not self._is_current(job):
+                return
+            self._refresh_book(result.book)  # tile and details pane follow "changed"
+            text = f"Converted '{result.book.title}' to EPUB"
+            if result.missing_images:
+                text += f"; {result.missing_images} image(s) could not be included"
+            if waiting:
+                self.toast(text)
+                for action in waiting:
+                    action()
+            elif result.guessed:
+                self._action_toast(
+                    f"{text}. A PDF's layout is guessed, so have a look first",
+                    "Open",
+                    lambda: self._on_file_action(book_id, "epub", "open"),
+                    stays=False,
+                )
+            else:
+                self.toast(text)
+
+        def done(error: Exception | None) -> None:
+            self._converting.pop(book_id, None)
+            self._details.refresh_files()
+            if error is not None and self._is_current(job):
+                self.toast(f"Could not convert: {error}")
+
+        job = self.worker.submit(
+            self.library.root_dir,
+            lambda library: [library.convert_book(book_id)],
+            on_item=converted,
+            on_done=done,
+        )
+
     def _send(self, book_id: str, destination_id: str) -> None:
         """Send, after offering to optimize a book e-readers would open slowly."""
         if not self._warned_slow(book_id, destination_id):
@@ -1593,8 +1829,17 @@ class Window(Adw.ApplicationWindow):
             case SendStatus.NO_SUITABLE_FORMAT:
                 has = ", ".join(f.format.upper() for f in result.book.files) or "no files"
                 takes = ", ".join(f.upper() for f in destination.formats)
-                self.toast(
-                    f"{destination.name} takes {takes}; '{title}' is only available as {has}"
+                text = f"{destination.name} takes {takes}; '{title}' is only available as {has}"
+                if "epub" not in destination.formats or convertible_file(result.book) is None:
+                    self.toast(text)
+                    return
+                book_id = result.book.id
+                self._action_toast(
+                    text,
+                    "Convert and Send",
+                    lambda: self._convert(
+                        book_id, then=lambda: self._send_now(book_id, destination.id)
+                    ),
                 )
 
     def _on_send_failed(self, job: Job, destination: Destination, error: Exception) -> None:
@@ -1628,17 +1873,23 @@ class Window(Adw.ApplicationWindow):
         else:
             mount.unmount_with_operation(Gio.MountUnmountFlags.NONE, operation, None, done)
 
-    def _action_toast(self, text: str, label: str, action: Callable[[], None]) -> None:
+    def _action_toast(
+        self, text: str, label: str, action: Callable[[], object], stays: bool = True
+    ) -> Adw.Toast:
         """Stays until dismissed: an offer like Replace must not vanish before it is read."""
         toast = Adw.Toast(
             title=text,
             use_markup=False,
             button_label=label,
-            timeout=0,
+            timeout=0 if stays else 8,
             priority=Adw.ToastPriority.HIGH,
         )
         toast.connect("button-clicked", lambda _t: action())
+        if stays:
+            self._lasting_toasts.add(toast)
+            toast.connect("dismissed", self._lasting_toasts.discard)
         self.toast_overlay.add_toast(toast)
+        return toast
 
     def _first_run_prompt(self) -> bool:
         self.open_preferences()
@@ -1657,6 +1908,7 @@ class Window(Adw.ApplicationWindow):
                 self.toast(f"Could not open library at {path}: {e}")
             return False
         self._cancel_import()  # its results belong to the old library
+        self._forget_edits()  # and so do edits not saved
         if self.library is not None:
             self.library.close()
         self.library = library

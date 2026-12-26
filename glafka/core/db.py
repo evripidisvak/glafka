@@ -15,6 +15,7 @@ from glafka.core.models import (
     HistoryEntry,
     utc_now,
 )
+from glafka.core.text import fold, same_name
 
 # Schema as the Rust version created it; its databases report user_version 0.
 _SCHEMA_V1 = """
@@ -293,6 +294,7 @@ class Database:
         self.conn = conn
         self.root = root.absolute() if root is not None else None
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.create_function("fold", 1, fold, deterministic=True)  # SQL LOWER() is ASCII only
         self._migrate()
 
     @classmethod
@@ -376,11 +378,14 @@ class Database:
         return self.get_book_by_id(row[0]) if row else None
 
     def find_by_title_author(self, title: str, author: str) -> Book | None:
-        row = self.conn.execute(
-            "SELECT id FROM books WHERE LOWER(title) = LOWER(?) AND LOWER(author) = LOWER(?)",
+        """None also when capitals without accents could be either of two books."""
+        rows = self.conn.execute(
+            "SELECT id, title FROM books WHERE fold(title) = fold(?) AND fold(author) = fold(?)",
             (title.strip(), author.strip()),
-        ).fetchone()
-        return self.get_book_by_id(row[0]) if row else None
+        ).fetchall()
+        same = [row for row in rows if row[1].strip().casefold() == title.strip().casefold()]
+        found = same[:1] or [row for row in rows if same_name(row[1], title)]
+        return self.get_book_by_id(found[0][0]) if len(found) == 1 else None
 
     def get_book_by_id(self, book_id: str) -> Book | None:
         row = self.conn.execute(
@@ -500,6 +505,12 @@ class Database:
     def add_file_to_book(self, file: BookFile) -> None:
         with self.conn:
             self._insert_file(file, file.book_id)
+
+    def delete_file(self, file_id: str, remove: Callable[[], None]) -> None:
+        """Forget one format; `remove` deals with the file, and the row stays if it raises."""
+        with self.conn:
+            self.conn.execute("DELETE FROM book_files WHERE id = ?", (file_id,))
+            remove()
 
     def update_book_metadata(
         self,

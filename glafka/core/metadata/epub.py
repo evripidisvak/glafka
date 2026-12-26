@@ -27,13 +27,13 @@ def parse_epub(epub_path: Path) -> ExtractedMetadata:
             meta, cover_href = parse_opf(opf_xml)
 
             if not meta.title:
-                meta.title = epub_path.stem or "Unknown Title"
+                meta.title = epub_path.stem.strip() or "Unknown Title"
 
             if cover_href:
                 cover_name = resolve_href(posixpath.dirname(opf_path), cover_href)
                 try:
                     data = zf.read(cover_name)
-                except KeyError:
+                except Exception:  # missing, damaged or encrypted: the details still count
                     data = None
                 if data is not None:
                     mime = "image/png" if cover_name.endswith(".png") else "image/jpeg"

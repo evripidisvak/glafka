@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from gi.repository import Adw, Gtk
 
 from glafka.core.models import Book, Destination, HistoryAction, HistoryEntry
+from glafka.core.text import matches
 from glafka.ui.book_card import cover_widget
 
 # (label, kind) filters before the per-destination ones
@@ -84,7 +85,7 @@ class HistoryView:
         destinations: list[Destination],
         query: str,
     ) -> None:
-        self._entries, self._books, self._query = entries, books, query.strip().casefold()
+        self._entries, self._books, self._query = entries, books, query
         chosen = self._filters[self._filter.get_selected()] if self._filters else None
         self._filters = [(label, kind, None) for label, kind in _KIND_FILTERS] + [
             (d.name, None, d.id) for d in destinations
@@ -109,8 +110,7 @@ class HistoryView:
             title = (
                 f"{book.title} {book.author}" if book else f"{entry.book_title} {entry.book_author}"
             )
-            text = f"{title} {entry.destination_name}".casefold()
-            if self._query and self._query not in text:
+            if not matches(self._query, title, entry.destination_name):
                 continue
             shown.append(entry)
         return shown

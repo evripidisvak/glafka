@@ -3,6 +3,7 @@ import zlib
 from gi.repository import Gdk, Gtk
 
 READER_ICON = "io.github.evripidisvak.Glafka-ereader-symbolic"  # ships in data/icons
+TAG_ICON = "io.github.evripidisvak.Glafka-tag-symbolic"
 EMAILED_ICON = "mail-unread-symbolic"
 
 
@@ -24,6 +25,7 @@ COVER_COLORS = [
 ]
 
 CSS = """
+.book-grid { padding: 16px; }
 .generated-cover { color: white; }
 .cover-placeholder { background-color: alpha(currentColor, 0.08); }
 .generated-cover .cover-title { font-weight: 800; }
