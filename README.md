@@ -17,7 +17,7 @@ Glafka keeps your ebooks in one tidy library and gets them onto your e-reader, b
 - Optimize EPUBs that e-readers open slowly (one huge text file split into smaller ones)
 - See which books are on your reader: it is checked each time you plug it in
 
-Early days: version 0.4. Converting MOBI and AZW3 is not there yet. Developed and tested on Fedora with GNOME and a PocketBook reader.
+Early days: version 0.5. Converting MOBI and AZW3 is not there yet. Developed and tested on Fedora with GNOME and a PocketBook reader.
 
 ## Install (Fedora, GNOME)
 

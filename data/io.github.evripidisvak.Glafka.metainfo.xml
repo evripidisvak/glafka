@@ -25,6 +25,21 @@
     <color type="primary" scheme_preference="dark">#1a5fb4</color>
   </branding>
   <releases>
+    <release version="0.5.0" date="2026-12-26">
+      <description>
+        <p>Text files and simple PDFs can be converted to EPUB.</p>
+        <ul>
+          <li>Convert to EPUB in the book details: TXT, HTML, Markdown, FB2, and PDFs with real text in one column; the original file stays</li>
+          <li>Convert and Send, when a reader does not take the format</li>
+          <li>HTML and Markdown files can be added to the library</li>
+          <li>Changes you have not saved are kept when you open another book, and closing the window asks about them</li>
+          <li>Deleted books go to the Trash, where the drive has one</li>
+          <li>After an import, a report shows what was skipped or failed, and why</li>
+          <li>Type anywhere to search, a list of keyboard shortcuts, and a window that also works when narrow</li>
+          <li>Many bug fixes</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-11-28">
       <description>
         <p>Books that e-readers open slowly are optimized.</p>
