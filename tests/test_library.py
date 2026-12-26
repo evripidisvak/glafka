@@ -1,4 +1,5 @@
 import sqlite3
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -353,3 +354,69 @@ def test_library_cover_is_what_the_epub_took_when_its_cover_was_only_guessed(tmp
 
     embedded = parse_epub(Path(updated.files[0].file_path)).cover_image.data
     assert Path(updated.cover_path).read_bytes() == embedded == b"jpeg"
+
+
+def test_a_book_needs_a_title_and_blank_authors_are_unknown(tmp_path, library):
+    book = library.import_file(make_epub(tmp_path / "h.epub", "Hyperion", "Dan Simmons")).book
+
+    with pytest.raises(GlafkaError, match="title"):
+        save(library, book, title="   ")
+    save(library, book, title=" Hyperion ", author="  ")
+
+    saved = library.get_book_by_id(book.id)
+    assert (saved.title, saved.author) == ("Hyperion", "Unknown Author")
+
+
+def test_unreadable_encryption_file_still_renames_the_folder(tmp_path, library):
+    epub = make_epub(tmp_path / "h.epub", "Hyperion", "Dan Simmons")
+    with zipfile.ZipFile(epub, "a") as zf:
+        zf.writestr("META-INF/encryption.xml", "<not xml")
+    book = library.import_file(epub).book
+    save(library, book, title="Endymion")
+
+    sync = library.sync_files(book.id)
+
+    assert len(sync.problems) == 1 and "not updated" in sync.problems[0]
+    assert Path(sync.book.files[0].file_path).parent.name == "Endymion"
+
+
+def test_delete_hands_files_and_cover_to_the_remover(tmp_path, library):
+    epub = make_epub(tmp_path / "h.epub", "Hyperion", "Dan Simmons", cover=b"cover")
+    book = library.import_file(epub).book
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    leftovers = library.delete_book(book.id, lambda p: p.rename(bin_dir / p.name))
+
+    assert leftovers == []
+    assert sorted(p.name for p in bin_dir.iterdir()) == ["Hyperion.epub", "cover.jpg"]
+    assert not (library.root_dir / "Dan Simmons").exists()
+
+
+def test_delete_reports_files_the_remover_refuses(tmp_path, library):
+    book = library.import_file(make_epub(tmp_path / "h.epub", "Hyperion", "Dan Simmons")).book
+
+    def refuse(_path):
+        raise RuntimeError("no trash here")  # GLib.Error is not an OSError either
+
+    assert [p.name for p in library.delete_book(book.id, refuse)] == ["Hyperion.epub"]
+
+
+def test_remove_format_keeps_the_book_and_its_last_file(tmp_path, library):
+    book = library.import_file(make_epub(tmp_path / "h.epub", "Hyperion", "Dan Simmons")).book
+    pdf = tmp_path / "Dan Simmons - Hyperion.pdf"
+    pdf.write_bytes(b"%PDF-1.4 dummy content")
+    library.import_file(pdf)
+    pdf_path = Path(book.files[0].file_path).with_suffix(".pdf")
+
+    def refuse(_path):
+        raise RuntimeError("no trash here")
+
+    with pytest.raises(GlafkaError, match="no trash here"):
+        library.remove_format(book.id, "pdf", refuse)
+    assert len(library.get_book_by_id(book.id).files) == 2 and pdf_path.exists()
+
+    updated = library.remove_format(book.id, "pdf", Path.unlink)
+    assert [f.format for f in updated.files] == ["epub"] and not pdf_path.exists()
+    with pytest.raises(GlafkaError, match="only file"):
+        library.remove_format(book.id, "epub", Path.unlink)

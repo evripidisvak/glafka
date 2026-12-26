@@ -2,11 +2,13 @@ import contextlib
 import logging
 import os
 import re
+import tempfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from glafka.core.config import LEGACY_NAME, default_library_path
+from glafka.core.convert import convert_to_epub, convertible_file
 from glafka.core.db import Database
 from glafka.core.device import RemoveResult, ScanResult, remove_from_device, scan_device
 from glafka.core.errors import RECOVERABLE_ERRORS, GlafkaError, MetadataError, NotFoundError
@@ -18,6 +20,7 @@ from glafka.core.importer import (
     ItemOutcome,
     ProgressCallback,
     RemoveOriginal,
+    add_format,
     claim_book_dir,
     compute_sha256,
     import_calibre_library,
@@ -55,6 +58,13 @@ class FileSync:
 
     book: Book | None
     problems: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Converted:
+    book: Book
+    missing_images: int  # shown in the source, but not in its file
+    guessed: bool = False  # from a PDF: paragraphs and chapters are a guess, worth a look
 
 
 def _is_title_folder(folder_name: str, title_dir: str) -> bool:
@@ -124,6 +134,9 @@ class LibraryManager:
         description: str | None,
         tags: list[str],
     ) -> None:
+        title, author = title.strip(), author.strip() or "Unknown Author"
+        if not title:
+            raise GlafkaError("A book needs a title")
         self.db.update_book_metadata(
             book_id, title, author, series, series_index, description, tags
         )
@@ -284,8 +297,9 @@ class LibraryManager:
             raise
         self._remove_empty_folders(old_dir)
 
-    def delete_book(self, book_id: str) -> list[Path]:
+    def delete_book(self, book_id: str, remove: RemoveOriginal = Path.unlink) -> list[Path]:
         """Remove a book from the index, then its files, cover, and folders left empty.
+        `remove` takes each file (the UI moves it to the Trash).
 
         Index first, so a file that can't be removed never leaves a broken entry behind.
         Only paths inside the library are touched; other files in the folder are kept.
@@ -306,14 +320,33 @@ class LibraryManager:
                 log.warning("Not deleting %s: outside the library", path)
                 continue
             try:
-                path.unlink(missing_ok=True)
-            except OSError as e:
+                if path.exists():
+                    remove(path)
+            except Exception as e:  # remover comes from the UI (GIO)
                 log.warning("Could not delete %s: %s", path, e)
                 leftovers.append(path)
             folders.add(path.parent)
         for folder in folders:
             self._remove_empty_folders(folder)
         return leftovers
+
+    def remove_format(self, book_id: str, fmt: str, remove: RemoveOriginal) -> Book:
+        """Drop one of a book's formats; `remove` takes the file. Nothing changes if it fails."""
+        book = self.db.get_book_by_id(book_id)
+        file = next((f for f in book.files if f.format == fmt), None) if book else None
+        if book is None or file is None:
+            raise NotFoundError(f"That book has no {fmt.upper()} file any more")
+        if len(book.files) == 1:
+            raise GlafkaError(f"It is the only file of '{book.title}'; delete the book instead")
+        path = Path(file.file_path)
+        try:
+            self.db.delete_file(
+                file.id,
+                lambda: remove(path) if path.exists() and self._inside_library(path) else None,
+            )
+        except Exception as e:  # remover comes from the UI (GIO)
+            raise GlafkaError(f"Could not remove {path.name}: {e}") from e
+        return self.db.get_book_by_id(book_id)
 
     def _inside_library(self, path: Path) -> bool:
         # normpath: a stored "../" must not lead outside the library
@@ -424,6 +457,23 @@ class LibraryManager:
             self.db.update_file_content(file.id, file.sha256, file.file_size)
         except RECOVERABLE_ERRORS as e:
             log.warning("Could not restore the record of %s: %s", file.file_path, e)
+
+    def convert_book(self, book_id: str) -> Converted:
+        """Make an EPUB from the book's text file or PDF, as another format of the same book."""
+        book = self.db.get_book_by_id(book_id)
+        if book is None:
+            raise NotFoundError(f"Book '{book_id}' not found")
+        if any(f.format == "epub" for f in book.files):
+            raise GlafkaError(f"'{book.title}' already has an EPUB")
+        file = convertible_file(book)
+        if file is None or not self._inside_library(Path(file.file_path)):
+            raise GlafkaError(f"'{book.title}' has no file Glafka can convert to EPUB")
+        with tempfile.TemporaryDirectory(prefix="glafka-convert-") as tmp:
+            out = Path(tmp) / "book.epub"
+            document = convert_to_epub(Path(file.file_path), file.format, book, out)
+            details = ExtractedMetadata(cover_image=document.cover)  # used if it has no cover
+            result = add_format(book, out, "epub", compute_sha256(out), details, self.db)
+        return Converted(result.book, document.missing_images, guessed=file.format == "pdf")
 
     def would_replace(self, book_id: str, destination: Destination) -> bool:
         """Whether a USB send replaces a copy already on that reader: one at the very path

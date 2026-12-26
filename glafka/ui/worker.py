@@ -26,8 +26,9 @@ def _on_main_thread(fn: Callable[..., None], *args: Any) -> None:
 class Job:
     """Handle for a submitted job; safe to use from any thread."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, must_finish: bool = False) -> None:
         self.root = root  # library the job works on
+        self.must_finish = must_finish  # runs even if the window closes first
         self._cancel = threading.Event()
 
     def cancel(self) -> None:
@@ -56,12 +57,14 @@ class LibraryWorker:
         job_fn: Callable[[LibraryManager], Iterable[T]],
         on_item: Callable[[T], None],
         on_done: Callable[[Exception | None], None],
+        must_finish: bool = False,
     ) -> Job:
         """Run job_fn(library) on the worker; on_item per yielded item, then on_done(error).
 
         Cancelling stops before the next item; on_done still runs.
+        `must_finish`: shutdown lets it run (saved edits still to be written into files).
         """
-        job = Job(root)
+        job = Job(root, must_finish)
         self._jobs.add(job)
 
         def finish(error: Exception | None) -> None:
@@ -98,10 +101,12 @@ class LibraryWorker:
 
     def cancel_all(self) -> None:
         for job in list(self._jobs):
-            job.cancel()
+            if not job.must_finish:
+                job.cancel()
 
     def shutdown(self) -> None:
-        """Cancel all jobs; the current item finishes, then the connection closes in its thread."""
+        """Cancel all but must_finish jobs; the current item finishes, then the connection
+        closes in its thread."""
         self.cancel_all()
         self._executor.submit(self._close_library)
         self._executor.shutdown(wait=False)

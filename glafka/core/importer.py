@@ -10,7 +10,13 @@ from enum import Enum, auto
 from pathlib import Path
 
 from glafka.core.db import Database, clean_series
-from glafka.core.errors import RECOVERABLE_ERRORS, GlafkaError, MetadataError, NotFoundError
+from glafka.core.errors import (
+    RECOVERABLE_ERRORS,
+    GlafkaError,
+    MetadataError,
+    NotFoundError,
+    reason,
+)
 from glafka.core.metadata import ExtractedMetadata
 from glafka.core.metadata.calibre import parse_calibre_opf
 from glafka.core.metadata.epub import parse_epub
@@ -21,7 +27,11 @@ from glafka.core.optimize import optimize as optimize_epub
 
 log = logging.getLogger(__name__)
 
-SUPPORTED_FORMATS = ("epub", "pdf", "mobi", "azw3", "txt", "fb2")
+SUPPORTED_FORMATS = ("epub", "pdf", "mobi", "azw3", "txt", "fb2", "html", "md")
+_ALIASES = {"htm": "html", "xhtml": "html", "markdown": "md"}
+FILE_EXTENSIONS = (*SUPPORTED_FORMATS, *_ALIASES)
+# Only when picked one by one: folders are full of web pages and READMEs that aren't books
+_NOT_FROM_FOLDERS = ("html", "md")
 _INVALID_CHARS = set('/\\?%*:|"<>.;=')
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -88,12 +98,13 @@ def compute_sha256(path: Path) -> str:
 
 
 def sanitize_component(name: str) -> str:
-    """Safe single path component: invalid characters to '_', at most 80 characters."""
+    """Safe single path component: invalid characters to '_', at most 80 characters and 200
+    bytes (names end at 255, and temporary ones need room for a suffix)."""
     cleaned = "".join(
         "_" if c in _INVALID_CHARS or unicodedata.category(c) == "Cc" else c for c in name
     )
     trimmed = cleaned.strip(" _")
-    return trimmed[:80] if trimmed else "Unknown"
+    return trimmed[:80].encode()[:200].decode(errors="ignore") if trimmed else "Unknown"
 
 
 def _new_id() -> str:
@@ -101,7 +112,8 @@ def _new_id() -> str:
 
 
 def _extension(path: Path) -> str:
-    return path.suffix.lower().removeprefix(".")
+    ext = path.suffix.lower().removeprefix(".")
+    return _ALIASES.get(ext, ext)
 
 
 def copy_without_overwrite(src: Path, dest: Path) -> None:
@@ -188,7 +200,9 @@ def collect_ebook_files(folder: Path, skip: Path | None = None) -> list[Path]:
         found += [
             here / name
             for name in sorted(filenames)
-            if not name.startswith(".") and _extension(Path(name)) in SUPPORTED_FORMATS
+            if not name.startswith(".")
+            and (ext := _extension(Path(name))) in SUPPORTED_FORMATS
+            and ext not in _NOT_FROM_FOLDERS
         ]
     return found
 
@@ -236,7 +250,7 @@ def import_files(
             result = import_file(path, library_dir, db)
         except RECOVERABLE_ERRORS as e:
             log.warning("Import of %s failed: %s", path, e)
-            yield ItemOutcome(path, error=str(e))
+            yield ItemOutcome(path, error=reason(e))
             continue
         outcome = ItemOutcome(path, [result])
         big = path in oversized if oversized is not None else None
@@ -374,7 +388,7 @@ def _place_new_file(
 
     # 3. Only now touch the disk
     if existing is not None:
-        return _add_format(existing, file_path, ext, sha256, meta, db)
+        return add_format(existing, file_path, ext, sha256, meta, db)
     return _create_book(file_path, ext, sha256, meta, library_dir, db)
 
 
@@ -439,7 +453,7 @@ def _create_book(
     return ImportResult(ImportStatus.IMPORTED, book, ext)
 
 
-def _add_format(
+def add_format(
     book: Book,
     file_path: Path,
     ext: str,
@@ -531,7 +545,7 @@ def import_calibre_books(
             results = import_calibre_directory(book_dir, library_dir, db)
         except RECOVERABLE_ERRORS as e:
             log.warning("Import of %s failed: %s", book_dir, e)
-            yield ItemOutcome(book_dir, error=str(e))
+            yield ItemOutcome(book_dir, error=reason(e))
         else:
             outcome = ItemOutcome(book_dir, results)
             epub = _first_epub(book_dir)
@@ -611,8 +625,8 @@ def _save_cover(meta: ExtractedMetadata, book_dir: Path) -> str | None:
 
 def fallback_metadata(path: Path) -> ExtractedMetadata:
     """Metadata from the filename: "Author - Title.ext" or just "Title.ext"."""
-    stem = path.stem or "Unknown"
+    stem = path.stem.strip() or "Unknown"
     author, sep, title = stem.partition(" - ")
-    if sep:
+    if sep and title.strip():
         return ExtractedMetadata(title=title.strip(), authors=[author.strip()])
     return ExtractedMetadata(title=stem, authors=["Unknown Author"])

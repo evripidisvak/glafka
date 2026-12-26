@@ -155,6 +155,7 @@ def create_book_card(item: BookObject) -> Gtk.Box:
         margin_start=8,
         margin_end=8,
         margin_bottom=8,
+        vexpand=True,  # tiles in a row end up equally tall, with or without a series
     )
     text_box.append(_label(book.title, ["heading"]))
     text_box.append(_label(book.author, ["caption", "dim-label"]))
@@ -163,6 +164,8 @@ def create_book_card(item: BookObject) -> Gtk.Box:
         text_box.append(_label(series, ["caption", "accent"]))
 
     formats_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, margin_top=4)
+    formats_box.set_valign(Gtk.Align.END)
+    formats_box.set_vexpand(True)
     for fmt in item.formats:
         formats_box.append(Gtk.Label(label=fmt, css_classes=["caption", "tag", "numeric"]))
     text_box.append(formats_box)

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from glafka.core.config import AppConfig
 from glafka.core.models import BookSort, EmailAccount
 
@@ -37,6 +39,34 @@ def test_list_view_choice_saved_and_off_by_default(tmp_path, monkeypatch):
     config.list_view = True
     config.save()
     assert AppConfig.load().list_view is True
+
+
+def test_window_size_saved_and_nonsense_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config = AppConfig(library_path=tmp_path)
+    assert config.window_size is None
+    config.window_size, config.maximized = (900, 700), True
+    config.save()
+    assert (AppConfig.load().window_size, AppConfig.load().maximized) == ((900, 700), True)
+
+    path = tmp_path / "glafka" / "config.json"
+    for bad in ([1, 2], [900], "900x700", [900, None], {"w": 900}):
+        path.write_text(json.dumps({"library_path": "/books", "window_size": bad}))
+        assert AppConfig.load().window_size is None
+        assert str(AppConfig.load().library_path) == "/books"
+
+
+def test_a_failed_save_keeps_the_old_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    AppConfig(library_path=tmp_path).save()
+
+    def fail(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("os.replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        AppConfig(library_path=tmp_path / "other").save()
+    assert AppConfig.load().library_path == tmp_path
 
 
 def test_config_moves_from_the_old_app_name(tmp_path, monkeypatch):
@@ -94,3 +124,17 @@ def test_broken_email_account_is_dropped(tmp_path, monkeypatch):
         config = AppConfig.load()
         assert config.email_account is None
         assert str(config.library_path) == "/books"  # the rest still loads
+
+
+def test_a_damaged_config_is_kept_when_another_is_saved(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = AppConfig.config_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert not AppConfig.is_damaged()  # none yet
+    path.write_text('{"library_path": "/data/MyBooks",}')
+
+    assert AppConfig.is_damaged()
+    AppConfig.load().save()
+
+    assert not AppConfig.is_damaged()
+    assert "/data/MyBooks" in path.with_name("config.json.damaged").read_text()

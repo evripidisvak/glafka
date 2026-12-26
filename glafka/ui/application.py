@@ -6,22 +6,12 @@ from gi.repository import Adw, Gdk, Gio, Gtk
 import glafka
 from glafka import APP_ID
 from glafka.core.config import AppConfig
+from glafka.ui.shortcuts import ACCELS
 from glafka.ui.style import load_css
 from glafka.ui.thumbnails import remove_legacy_cache
 from glafka.ui.window import Window
 
 log = logging.getLogger(__name__)
-
-# GNOME's usual keys; Ctrl+W closes the window through GTK's built-in action
-_SHORTCUTS = {
-    "win.add-books": ["<Control>o"],
-    "win.add-folder": ["<Control><Shift>o"],
-    "win.search": ["<Control>f"],
-    "win.save-details": ["<Control>s"],
-    "win.preferences": ["<Control>comma"],
-    "window.close": ["<Control>w"],
-    "app.quit": ["<Control>q"],
-}
 
 
 class Application(Adw.Application):
@@ -34,9 +24,9 @@ class Application(Adw.Application):
         _add_icon_paths()
         Gtk.Window.set_default_icon_name(APP_ID)
         quit_action = Gio.SimpleAction.new("quit", None)
-        quit_action.connect("activate", lambda *_args: self.quit())
+        quit_action.connect("activate", lambda *_args: self._close_windows())
         self.add_action(quit_action)
-        for action, accels in _SHORTCUTS.items():
+        for action, accels in ACCELS.items():
             self.set_accels_for_action(action, accels)
         try:
             AppConfig.migrate_legacy()  # before anything reads the config
@@ -45,7 +35,15 @@ class Application(Adw.Application):
         remove_legacy_cache()
 
     def do_activate(self) -> None:
-        Window(application=self).present()
+        # One window: each has its own library worker, and only one may write at a time
+        window = self.get_active_window() or Window(application=self)
+        window.present()
+
+    def _close_windows(self) -> None:
+        """Not quit(): a window that closes stops its jobs first; the app ends with the last."""
+        for window in self.get_windows():
+            if isinstance(window, Window):
+                window.request_close()
 
 
 def _add_icon_paths() -> None:

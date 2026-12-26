@@ -9,6 +9,7 @@ import re
 import shutil
 import time
 import zipfile
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -72,7 +73,14 @@ def write_epub_metadata(
             replace[opf_name] = _serialize(package)
             rewrite_zip(zin, epub, replace, add)
             return used
-    except zipfile.BadZipFile as e:
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        RuntimeError,  # e.g. a password-protected entry
+        NotImplementedError,  # e.g. an unknown compression
+        etree.XMLSyntaxError,
+    ) as e:
         raise MetadataError(f"Not a valid EPUB: {e}") from e
 
 
@@ -252,14 +260,14 @@ def _fit_cover_pages(
                     image.set(attribute, f"{value}{match.group(2)}")
             changed = True
         if changed:
-            _keep_end_tags(root)
+            keep_end_tags(root)
             tree = root.getroottree()
             encoding = tree.docinfo.encoding or "utf-8"
             pages[name] = etree.tostring(tree, xml_declaration=True, encoding=encoding)
     return pages
 
 
-def _keep_end_tags(root: etree._Element) -> None:
+def keep_end_tags(root: etree._Element) -> None:
     """<title></title>, not <title/>: readers that parse XHTML as HTML misread the short form."""
     for element in root.iter():
         if not isinstance(element.tag, str) or len(element) or element.text is not None:

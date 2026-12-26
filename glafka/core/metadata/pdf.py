@@ -35,7 +35,7 @@ def parse_pdf(path: Path) -> ExtractedMetadata:
     author = next((a.strip() for a in info.get("Author", "").split(";") if a.strip()), "")
     if author:
         meta.authors = [author]
-    meta.cover_image = _render_first_page(path)
+    meta.cover_image = render_first_page(path)
     return meta
 
 
@@ -66,7 +66,7 @@ def _pdfinfo(path: Path) -> dict[str, str]:
     return info
 
 
-def _render_first_page(path: Path) -> CoverImage | None:
+def render_first_page(path: Path) -> CoverImage | None:
     with tempfile.TemporaryDirectory(prefix="glafka-pdf-") as tmp:
         out = Path(tmp) / "cover"
         args = ["pdftoppm", "-f", "1", "-l", "1", "-singlefile", "-jpeg", "-jpegopt"]

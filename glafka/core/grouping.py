@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from glafka.core.models import Book, BookSort
+from glafka.core.text import fold
 
 
 class GroupBy(Enum):
@@ -28,7 +29,7 @@ def sort_key(sort: BookSort) -> tuple[Callable[[Book], tuple], bool]:
         case BookSort.AUTHOR_ASC | BookSort.AUTHOR_DESC:
 
             def key(b: Book) -> tuple:
-                return (b.author.casefold(), *_title_order(b))
+                return (fold(b.author), *_title_order(b))
 
         case BookSort.DATE_ADDED_ASC | BookSort.DATE_ADDED_DESC:
 
@@ -38,7 +39,7 @@ def sort_key(sort: BookSort) -> tuple[Callable[[Book], tuple], bool]:
         case BookSort.SERIES_INDEX_ASC:
 
             def key(b: Book) -> tuple:
-                return ((b.series or "").casefold(), *_series_order(b))
+                return (fold(b.series or ""), *_series_order(b))
 
     return key, sort in _DESCENDING
 
@@ -60,7 +61,7 @@ def group_books(
                 groups.setdefault(name.casefold(), Group(name, [])).books.append(book)
 
     key, reverse = (_series_order, False) if by is GroupBy.SERIES else sort_key(sort)
-    ordered = [groups[name] for name in sorted(groups)]
+    ordered = [groups[name] for name in sorted(groups, key=lambda n: (fold(n), n))]
     for group in ordered:
         group.books.sort(key=key, reverse=reverse)
     return ordered
@@ -77,7 +78,7 @@ def _names(book: Book, by: GroupBy) -> list[str]:
 
 
 def _title_order(book: Book) -> tuple:
-    return (book.title.casefold(), book.id)
+    return (fold(book.title), book.id)
 
 
 def _series_order(book: Book) -> tuple:

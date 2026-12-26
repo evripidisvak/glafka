@@ -91,3 +91,18 @@ def test_sort_applies_inside_sections_but_not_to_series():
 
     assert summary(by_author) == [("Tana French", ["Zeta", "Alpha"])]
     assert summary(by_series) == [("S", ["Zeta", "Alpha"])]  # reading order: #1 then #2
+
+
+def test_accented_titles_sort_with_their_letter():
+    titles = ["Ωκεανός", "Έμβια όντα", "Αλφαβητάρι", "Zorba", "Émile", "Dune", "Όμηρος"]
+    key, _reverse = sort_key(BookSort.TITLE_ASC)
+
+    assert [b.title for b in sorted(map(book, titles), key=key)] == [
+        "Dune", "Émile", "Zorba", "Αλφαβητάρι", "Έμβια όντα", "Όμηρος", "Ωκεανός",
+    ]  # fmt: skip
+
+
+def test_accented_group_names_sort_with_their_letter():
+    books = [book("1", author="Ωμέγα"), book("2", author="Έψιλον"), book("3", author="Βήτα")]
+
+    assert [g.name for g in group_books(books, GroupBy.AUTHOR)] == ["Βήτα", "Έψιλον", "Ωμέγα"]

@@ -8,7 +8,8 @@ Glafka keeps your ebooks in one tidy library and gets them onto your e-reader, b
 
 ## Features
 
-- Import EPUB and PDF files, whole folders, or a Calibre library (drag and drop works too)
+- Import EPUB, PDF, FB2, TXT, HTML and Markdown files, whole folders, or a Calibre library (drag and drop works too)
+- Convert TXT, HTML, Markdown, FB2 and simple PDFs (real text, one column) to EPUB, with chapters, contents and cover; no Calibre needed
 - Browse by author, series and tag, as a cover grid or a list; search and sort
 - Edit details; edits are written back into EPUB files, and folders are renamed to match
 - Set a cover from any image file (or use the generated one); it goes into the EPUB too, so the reader shows it
@@ -16,12 +17,12 @@ Glafka keeps your ebooks in one tidy library and gets them onto your e-reader, b
 - Optimize EPUBs that e-readers open slowly (one huge text file split into smaller ones)
 - See which books are on your reader: it is checked each time you plug it in
 
-Early days: version 0.4. Converting between formats is not there yet. Developed and tested on Fedora with GNOME and a PocketBook reader.
+Early days: version 0.5. Converting MOBI and AZW3 is not there yet. Developed and tested on Fedora with GNOME and a PocketBook reader.
 
 ## Install (Fedora, GNOME)
 
 ```sh
-sudo dnf install git meson python3-gobject python3-lxml poppler-utils libsecret
+sudo dnf install git meson python3-gobject python3-lxml python3-markdown poppler-utils libsecret
 git clone https://github.com/evripidisvak/glafka.git
 cd glafka
 meson setup _build --prefix="$HOME/.local"

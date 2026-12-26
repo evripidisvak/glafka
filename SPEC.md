@@ -18,7 +18,7 @@ Status and task breakdown: see `PLAN.md`.
 ## Non-goals (v1)
 Built-in reader, RSS/news, content server, plugins, DRM handling (never), OCR for scanned PDFs.
 
-Deferred to v1.1: online metadata lookup, built-in (pure Python) PDF to EPUB conversion.
+Deferred to v1.1: online metadata lookup.
 
 ## Target user
 Fedora/GNOME user, mostly EPUB plus some PDF, one e-reader (first target: PocketBook Era Lite), existing Calibre library.
@@ -31,7 +31,8 @@ Fedora/GNOME user, mostly EPUB plus some PDF, one e-reader (first target: Pocket
 - File paths are stored relative to the library root, so the library folder can be moved or backed up as a whole.
 - One book entry, many formats: a book (metadata, cover, tags) links one file per format (e.g. EPUB and PDF).
 - Import by drag-and-drop, file picker, or whole folder. Imports run in the background with progress.
-- Formats: EPUB (full metadata), PDF (title and first author from the document info, first page as cover; via poppler-utils `pdfinfo`/`pdftoppm`; junk titles like "Microsoft Word - x.docx" fall back to the file name), others stored with filename-derived metadata.
+- Formats: EPUB (full metadata), PDF (title and first author from the document info, first page as cover; via poppler-utils `pdfinfo`/`pdftoppm`; junk titles like "Microsoft Word - x.docx" fall back to the file name), others (MOBI, AZW3, FB2, TXT, HTML, Markdown) stored with filename-derived metadata. HTML and Markdown are only taken when picked or dropped as files, not from a folder (web pages, READMEs).
+- Deleting a book, or one of its formats, moves the files to the Trash; on a drive without a Trash the question says they are deleted permanently.
 - Duplicate detection by content hash, then title+author. A title+author match in a new format is attached to the existing book. A title+author match in a format the book already has is skipped and reported.
 - An import never overwrites an existing file. A new book whose folder name is already taken gets a numbered suffix: `Title (2)`.
 - Preference "Move Files Into the Library" (off by default): after a successful import the original goes to the Trash, also when an identical copy was already in the library. Never for skipped (different edition) or failed files, Calibre libraries, or files that are already inside the library.
@@ -46,7 +47,7 @@ Fedora/GNOME user, mostly EPUB plus some PDF, one e-reader (first target: Pocket
 - Cover grid, with a list-view toggle.
 - Sidebar: All, Recently added, Authors, Series, Tags, On reader (books on a USB reader at its last check; their covers carry a small e-reader badge), History. A book emailed but not found by a scan yet carries an envelope badge instead (one badge at a time).
 - Grouped categories: Authors, Series and Tags separate the books into one section per group, with a header showing the group name (not just a sort order). Series sections are ordered by series index. A book with several tags appears under each of its tags.
-- Instant search over title, author, series.
+- Instant search over title, author, series: every word must be found somewhere, case and accents don't matter (also Greek). Typing anywhere starts a search.
 - Sort by title, author, date added, series index.
 
 ### 3. Metadata
@@ -81,25 +82,34 @@ Pluggable backends behind a `Converter` interface in `glafka.core`. The app pick
 | Conversion | Built-in (Python) | Optional `ebook-convert` |
 |---|---|---|
 | TXT / HTML / Markdown / FB2 to EPUB | yes | yes |
-| PDF (text-based) to EPUB | v1.1, best effort | yes (the v1 path) |
+| PDF (real text, one column) to EPUB | yes, best effort | later, for difficult ones |
 | MOBI / AZW3 / others | no | yes |
 
-Built-in PDF to EPUB (v1.1):
-- Extract text with positions and font info.
-- Remove repeated headers, footers and page numbers.
-- Join lines into paragraphs; fix hyphenation.
-- Detect headings from font size; build chapters and a table of contents.
-- Detect code blocks by monospace font; preserve indentation from x-offsets; emit `<pre><code>`.
-- Tables and figures: best effort, may degrade. Multi-column layouts are not supported.
-- Scanned (image-only) PDFs are detected and rejected with a clear message.
+Built-in PDF to EPUB (done), with poppler-utils only (`pdftohtml -xml` for the place, font and size of the text, `pdftoppm` to draw):
+- Running headers, footers and page numbers are removed: only where most lines at that spot are such lines, as the text of a page can end there too.
+- Lines are joined into paragraphs by indent, gap, or a last line with room for the next word; also across pages, captions and footnotes. A hyphen at a line's end stays when the book spells the word so elsewhere.
+- Chapters from the bookmarks, else at "Chapter 1" / "Κεφάλαιο Α΄", else at the largest repeated headings. The printed table of contents is left out: only under its heading, or on pages at the front with little else. Rising numbers anywhere else are a table and stay.
+- Code (fonts named so, or with letters of one width) becomes `<pre>` with its indentation.
+- Images, diagrams and tables are kept as pictures of that part of the page, with their words as the alt text. Formulas are not handled: inline ones come out as plain text.
+- A first page with few words is taken as the cover, unless it has a chapter heading or running text.
+- Refused with a clear message: scans, text in columns, password, copying not allowed.
 
 Behavior rules:
 - If `ebook-convert` is missing, the UI says what is unavailable and why, instead of failing.
-- For technical PDFs the UI notes that the PDF itself may read better on the device.
+- After converting a PDF the message says that its layout was guessed, with an Open button to check it.
 - Conversion runs in the background with progress; the original file is never modified.
 
+Built-in text formats to EPUB (done):
+- **Convert to EPUB** on the file's row in the details, or **Convert and Send** when a destination takes EPUB but not the book's format. The EPUB joins the same book; the original stays. A book that has an EPUB is not converted.
+- Details and cover come from the library; an FB2's own cover is used when the book has none.
+- Chapters: TXT by headings such as "Chapter 1" / "Κεφάλαιο Α΄" or form feeds; HTML and Markdown by headings; FB2 by sections, with its notes linked.
+- TXT without an encoding mark: UTF-8, else a guess between Western, Greek and Cyrillic code pages.
+- Images: those inside the file, only. Images next to an HTML or Markdown file are not in the library: left out, and counted in the message.
+- Scripts, styles and forms are dropped. Markdown needs `python3-markdown`; without it the message says so.
+
 ## UI (GNOME HIG)
-- `AdwNavigationSplitView`: sidebar, content, details (collapses on narrow windows).
+- `AdwNavigationSplitView`: sidebar, content, details. Under 860sp the details slide over the books; under 620sp the sidebar is its own page.
+- Edits left unsaved (another book opened, details closed) are kept behind a toast with Save, and come back with the book; closing the window asks.
 - `GtkGridView` with list model for covers; thumbnails cached on disk and loaded asynchronously.
 - `AdwToastOverlay`, `AdwPreferencesDialog`, `AdwStatusPage` for the empty state.
 - Follows system light/dark and accent color.
@@ -108,7 +118,7 @@ Behavior rules:
 
 ## Architecture
 Python package `glafka`, installed with Meson so GNOME Builder can build and run it (`python3 -m glafka` runs it from the source tree):
-- `glafka.core`: no GTK (`gi`) imports. Modules: `library`, `metadata`, `importer`, `grouping`, `text`, `send` (USB), `mail` (email), later `convert`.
+- `glafka.core`: no GTK (`gi`) imports. Modules: `library`, `metadata`, `importer`, `grouping`, `text`, `send` (USB), `mail` (email), `convert`.
 - `glafka.ui`: GTK4/libadwaita app, thin layer over `core`.
 - Long-running work (import, hashing, conversion, sending) runs off the main thread.
 - Database schema is versioned with `PRAGMA user_version`; every schema change ships a migration.
@@ -118,7 +128,7 @@ Stack: Python 3.11+, PyGObject (GTK 4, libadwaita), standard library `sqlite3`, 
 
 ## Open decisions
 - Distribution: Meson install from source first; Flatpak later (needs removable-media permission for USB; `ebook-convert` backend unavailable in sandbox unless via `flatpak-spawn --host`).
-- PDF library choice (v1.1): pick after a spike comparing font and position data quality (candidates: `pdfminer.six` (MIT), `pypdf` (BSD)). Avoid AGPL dependencies (e.g. MuPDF / PyMuPDF) unless the app itself will be AGPL.
+- PDF library: decided 2026-12-26, none. poppler-utils (already used for covers) gives position and font data good enough; `pdfminer.six` (MIT) is the fallback if that changes. Still no AGPL dependency (PyMuPDF).
 - Name availability: `glafka` checked 2026-10-31: free on PyPI and Flathub, two small unrelated GitHub repos. Re-check before publishing.
 
 ## Milestones

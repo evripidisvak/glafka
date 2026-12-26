@@ -25,5 +25,6 @@ install_data(
 
 install_data(
   'icons/hicolor/scalable/actions/io.github.evripidisvak.Glafka-ereader-symbolic.svg',
+  'icons/hicolor/scalable/actions/io.github.evripidisvak.Glafka-tag-symbolic.svg',
   install_dir: datadir / 'icons' / 'hicolor' / 'scalable' / 'actions'
 )
